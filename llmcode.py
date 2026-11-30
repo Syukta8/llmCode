@@ -361,6 +361,23 @@ def cmd_download(args):
     return 0
 
 
+def _find_sibling_mmproj(model_path: Path):
+    """Return sibling mmproj*.gguf path in model_path's directory, or None."""
+    try:
+        resolved = model_path.resolve()
+        for cand in sorted(model_path.parent.glob('*.gguf')):
+            if cand.is_file() and 'mmproj' in cand.name.lower() and cand.resolve() != resolved:
+                return cand
+    except Exception:
+        pass
+    return None
+
+
+def _has_cli_flag(raw_args, flag: str) -> bool:
+    """Return True if flag or flag=... is already present in raw_args."""
+    return any(a == flag or a.startswith(f'{flag}=') for a in raw_args)
+
+
 def cmd_serve(args):
     """Serve a local GGUF model via llama-server."""
     sync_config()
@@ -373,14 +390,14 @@ def cmd_serve(args):
     if host not in ('127.0.0.1', 'localhost'):
         print(f"Notice: Binding server to '{host}' (LAN accessible).")
 
+    ggufs = [p for p in sorted(MODEL_DIR.rglob('*.gguf')) if 'mmproj' not in p.name.lower()]
     model_file = None
     if args.model:
-        for p in MODEL_DIR.rglob('*.gguf'):
+        for p in ggufs:
             if args.model.lower() in p.name.lower():
                 model_file = p
                 break
     if not model_file:
-        ggufs = list(MODEL_DIR.rglob('*.gguf'))
         if not ggufs:
             print("No GGUF models found in models/. Run 'python llmcode.py download 7b' first.")
             return 1
@@ -418,8 +435,19 @@ def cmd_serve(args):
         cmd.append('--cont-batching')
     if args.kv_cache != 'f16':
         cmd += ['-ctk', args.kv_cache, '-ctv', args.kv_cache]
-    if args.custom_flags:
-        raw_extra = [c for c in args.custom_flags.split() if c.strip()]
+
+    raw_extra = [c for c in args.custom_flags.split() if c.strip()] if args.custom_flags else []
+    reasoning_mode = getattr(args, 'reasoning', 'on') or 'on'
+    if not _has_cli_flag(raw_extra, '--reasoning'):
+        cmd += ['--reasoning', reasoning_mode]
+
+    mmproj_mode = getattr(args, 'mmproj_mode', 'auto') or 'auto'
+    if mmproj_mode == 'auto' and not _has_cli_flag(raw_extra, '--mmproj'):
+        sibling_mmproj = _find_sibling_mmproj(model_file)
+        if sibling_mmproj:
+            cmd += ['--mmproj', str(sibling_mmproj)]
+
+    if raw_extra:
         if parallel_slots > 1:
             cleaned_extra = []
             i = 0
@@ -694,6 +722,8 @@ def main():
     p_serve.add_argument("--port", type=int, default=8080, help="Port to listen on")
     p_serve.add_argument("--host", default="127.0.0.1", help="Host address to bind to (default: 127.0.0.1)")
     p_serve.add_argument("--alias", default="", help="Model alias")
+    p_serve.add_argument("--mmproj-mode", default="auto", choices=["auto", "off"], help="Sibling mmproj auto-attachment")
+    p_serve.add_argument("--reasoning", default="on", choices=["on", "off"], help="Reasoning mode (--reasoning on|off)")
     p_serve.add_argument("--custom-flags", default="", help="Additional raw flags to pass")
     p_serve.set_defaults(func=cmd_serve)
 

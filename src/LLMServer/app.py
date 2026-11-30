@@ -685,6 +685,10 @@ def get_gguf_metadata(model_path: Path) -> Dict[str, Any]:
         'key_length': 128,
         'value_length': 128,
         'full_attention_interval': 0,
+        'sliding_window': 0,
+        'full_attention_layers': 0,
+        'swa_layers': 0,
+        'loop_count': 0,
         'sibling_mmproj': None,
     }
     try:
@@ -751,7 +755,21 @@ def get_gguf_metadata(model_path: Path) -> Dict[str, Any]:
                     alen = struct.unpack('<Q', alen_b)[0]
                     sz = scalar_sizes.get(atype)
                     if sz:
-                        f.seek(sz * alen, os.SEEK_CUR)
+                        want_arr = (
+                            alen <= 4096
+                            and (
+                                key.endswith('.attention.head_count_kv')
+                                or key.endswith('.attention.sliding_window_pattern')
+                            )
+                        )
+                        if want_arr and atype in (4, 5, 7, 10, 11):
+                            arr_bytes = f.read(sz * alen)
+                            if len(arr_bytes) < sz * alen:
+                                break
+                            fmt_map = {4: 'I', 5: 'i', 7: '?', 10: 'Q', 11: 'q'}
+                            raw_kv[key] = list(struct.unpack(f'<{alen}{fmt_map[atype]}', arr_bytes))
+                        else:
+                            f.seek(sz * alen, os.SEEK_CUR)
                     elif atype == 8:
                         for _ in range(alen):
                             slen_b = f.read(8)
@@ -768,13 +786,50 @@ def get_gguf_metadata(model_path: Path) -> Dict[str, Any]:
         meta = dict(default_meta)
         meta['architecture'] = arch
         if arch:
+            block_count = int(raw_kv.get(f'{arch}.block_count', 0) or 0)
+            head_kv_raw = raw_kv.get(f'{arch}.attention.head_count_kv', 0)
+            if isinstance(head_kv_raw, list):
+                pos_heads = [int(h) for h in head_kv_raw if int(h) > 0]
+                head_count_kv = int(round(sum(pos_heads) / len(pos_heads))) if pos_heads else 0
+            else:
+                head_count_kv = int(head_kv_raw or 0)
+
+            full_attn_interval = int(raw_kv.get(f'{arch}.full_attention_interval', 0) or 0)
+            sliding_window = int(raw_kv.get(f'{arch}.attention.sliding_window', 0) or 0)
+            swa_pattern = raw_kv.get(f'{arch}.attention.sliding_window_pattern')
+            loop_count = int(raw_kv.get(f'{arch}.loop.count', 0) or 0)
+            loop_start = int(raw_kv.get(f'{arch}.loop.start', 0) or 0)
+            loop_end = int(raw_kv.get(f'{arch}.loop.end', 0) or 0)
+            valid_loop = loop_count > 1 and 0 <= loop_start < loop_end <= block_count
+
+            full_attn_layers = 0
+            swa_layers = 0
+            if block_count > 0:
+                if isinstance(swa_pattern, list) and len(swa_pattern) == block_count:
+                    expanded = [bool(x) for x in swa_pattern]
+                    if valid_loop:
+                        expanded.extend(expanded[loop_start:loop_end] * (loop_count - 1))
+                    swa_layers = sum(1 for is_swa in expanded if is_swa)
+                    full_attn_layers = len(expanded) - swa_layers
+                else:
+                    effective_blocks = block_count + ((loop_count - 1) * (loop_end - loop_start) if valid_loop else 0)
+                    if full_attn_interval > 0:
+                        full_attn_layers = max(1, (effective_blocks + full_attn_interval - 1) // full_attn_interval)
+                        swa_layers = max(0, effective_blocks - full_attn_layers) if sliding_window > 0 else 0
+                    else:
+                        full_attn_layers = effective_blocks
+
             meta['context_length'] = int(raw_kv.get(f'{arch}.context_length', 0) or 0)
             meta['nextn_predict_layers'] = int(raw_kv.get(f'{arch}.nextn_predict_layers', 0) or 0)
-            meta['block_count'] = int(raw_kv.get(f'{arch}.block_count', 0) or 0)
-            meta['head_count_kv'] = int(raw_kv.get(f'{arch}.attention.head_count_kv', 0) or 0)
+            meta['block_count'] = block_count
+            meta['head_count_kv'] = head_count_kv
             meta['key_length'] = int(raw_kv.get(f'{arch}.attention.key_length', 128) or 128)
             meta['value_length'] = int(raw_kv.get(f'{arch}.attention.value_length', 128) or 128)
-            meta['full_attention_interval'] = int(raw_kv.get(f'{arch}.full_attention_interval', 0) or 0)
+            meta['full_attention_interval'] = full_attn_interval
+            meta['sliding_window'] = sliding_window
+            meta['full_attention_layers'] = full_attn_layers
+            meta['swa_layers'] = swa_layers
+            meta['loop_count'] = loop_count
         _gguf_meta_cache[cache_key] = (mtime, dict(meta))
         meta['sibling_mmproj'] = find_sibling_mmproj(p)
         return meta
@@ -812,6 +867,10 @@ def models():
                     'key_length': meta.get('key_length', 128),
                     'value_length': meta.get('value_length', 128),
                     'full_attention_interval': meta.get('full_attention_interval', 0),
+                    'sliding_window': meta.get('sliding_window', 0),
+                    'full_attention_layers': meta.get('full_attention_layers', 0),
+                    'swa_layers': meta.get('swa_layers', 0),
+                    'loop_count': meta.get('loop_count', 0),
                     'sibling_mmproj': meta.get('sibling_mmproj'),
                 })
             if len(found) >= 500:
@@ -1015,7 +1074,8 @@ def launch_backend_process(backend, path, params):
         if rag_on:
             args += ['--embeddings', '--pooling', 'mean']
         args.extend(ext_flags)
-        if effective_ctx > 0 and not any('--override-kv' in a for a in custom_args):
+        # Only override native context_length when extending past it so native metadata is never shrunk.
+        if orig_ctx > 0 and effective_ctx > orig_ctx and not any('--override-kv' in a for a in custom_args):
             if arch:
                 args.extend(['--override-kv', f'{arch}.context_length=int:{effective_ctx}'])
         if mtp_active:
