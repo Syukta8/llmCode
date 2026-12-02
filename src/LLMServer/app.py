@@ -26,9 +26,11 @@ from src.common.paths import (
     build_binary_env,
     get_llama_server_binary,
     get_koboldcpp_binary,
+    get_mlx_python,
     get_ollama_binary,
     get_selected_agents,
     get_standard_alias,
+    is_apple_silicon,
     load_config,
     load_hardware,
     no_window_kwargs,
@@ -61,7 +63,7 @@ from src.common.harness_config import (
     DEFAULT_MCP_CATALOG,
     DEFAULT_MCP_SERVERS,
 )
-from src.common.endpoint import ensure_litellm_proxy, resolve_base_url, stop_litellm_proxy, proxy_status
+from src.common.endpoint import PROXY_PORT_OFFSET, ensure_litellm_proxy, resolve_base_url, stop_litellm_proxy, proxy_status
 
 # Auto-verify and sync paths in config/config.json on server startup
 _initial_cfg = sync_config()
@@ -346,7 +348,7 @@ def append_log(message: str):
 
 class Deploy(BaseModel):
     path: str
-    backend: str = Field(default='llama.cpp', pattern=r'^(llama\.cpp|koboldcpp|ollama)$')
+    backend: str = Field(default='llama.cpp', pattern=r'^(llama\.cpp|koboldcpp|ollama|mlx)$')
     alias: str = Field(default='llamacpp', pattern=r'^[a-zA-Z0-9_.-]{1,90}$')
     layers: int = Field(default=8, ge=0, le=999)
     context: int = Field(default=8192, ge=512, le=1048576)
@@ -372,12 +374,16 @@ class Deploy(BaseModel):
     spec_draft_n_max: int = Field(default=16, ge=1, le=64)
     spec_draft_p_min: float = Field(default=0.75, ge=0.0, le=1.0)
     mmproj_mode: str = Field(default='auto', pattern=r'^(auto|off)$')
+    mlx_max_tokens: int = Field(default=4096, ge=1, le=1048576)
+    mlx_draft_model: str = ''
+    mlx_trust_remote_code: bool = False
     custom_flags: str = ''
 
 
 class Download(BaseModel):
     repo: str
-    filename: str
+    filename: str = ''
+    format: str = Field(default='gguf', pattern=r'^(gguf|mlx)$')
 
 
 class RAGIndexRequest(BaseModel):
@@ -394,7 +400,7 @@ class HarnessLaunch(BaseModel):
     harness: str = Field(default='opencode', pattern=r'^(opencode|claude|codex)$')
     project_dir: str
     model_path: str = ''
-    backend: str = Field(default='llama.cpp', pattern=r'^(llama\.cpp|koboldcpp|ollama)$')
+    backend: str = Field(default='llama.cpp', pattern=r'^(llama\.cpp|koboldcpp|ollama|mlx)$')
     alias: str = Field(default='llamacpp', pattern=r'^[a-zA-Z0-9_.-]{1,90}$')
     layers: int = Field(default=8, ge=0, le=999)
     context: int = Field(default=8192, ge=512, le=1048576)
@@ -420,6 +426,9 @@ class HarnessLaunch(BaseModel):
     spec_draft_n_max: int = Field(default=16, ge=1, le=64)
     spec_draft_p_min: float = Field(default=0.75, ge=0.0, le=1.0)
     mmproj_mode: str = Field(default='auto', pattern=r'^(auto|off)$')
+    mlx_max_tokens: int = Field(default=4096, ge=1, le=1048576)
+    mlx_draft_model: str = ''
+    mlx_trust_remote_code: bool = False
     custom_flags: str = ''
     restore_history: bool = False
     session_id: str = ''
@@ -444,8 +453,81 @@ class SequenceRunRequest(BaseModel):
     timeout_sec: int = Field(default=300, ge=5, le=3600)
 
 
-def safe_model_path(path):
-    p = Path(path).expanduser().resolve()
+HF_REPO_RE = re.compile(r'^[\w.-]+/[\w.-]+$')
+
+
+def is_hf_model_dir(d: Path) -> bool:
+    """Returns True when directory holds an HF/MLX safetensors model (config.json + *.safetensors)."""
+    if not d.is_dir() or not (d / 'config.json').is_file():
+        return False
+    return any(d.glob('*.safetensors'))
+
+
+def get_hf_dir_metadata(d: Path) -> Dict[str, Any]:
+    """Reads config.json and safetensors weight sizes from an HF/MLX model directory."""
+    meta: Dict[str, Any] = {
+        'architecture': '',
+        'context_length': 0,
+        'quantization_bits': 0,
+        'block_count': 0,
+        'head_count_kv': 0,
+        'size_bytes': 0,
+        'size_gb': 0.0,
+    }
+    try:
+        total_bytes = sum(f.stat().st_size for f in d.glob('*.safetensors') if f.is_file())
+        meta['size_bytes'] = total_bytes
+        meta['size_gb'] = round(total_bytes / 1e9, 2)
+    except Exception:
+        pass
+    try:
+        cfg = json.loads((d / 'config.json').read_text(encoding='utf-8'))
+        if isinstance(cfg, dict):
+            text_cfg = cfg.get('text_config') if isinstance(cfg.get('text_config'), dict) else {}
+            meta['architecture'] = str(cfg.get('model_type') or text_cfg.get('model_type') or '')
+            meta['context_length'] = int(
+                cfg.get('max_position_embeddings')
+                or text_cfg.get('max_position_embeddings')
+                or 0
+            )
+            meta['block_count'] = int(
+                cfg.get('num_hidden_layers')
+                or text_cfg.get('num_hidden_layers')
+                or 0
+            )
+            meta['head_count_kv'] = int(
+                cfg.get('num_key_value_heads')
+                or text_cfg.get('num_key_value_heads')
+                or cfg.get('num_attention_heads')
+                or text_cfg.get('num_attention_heads')
+                or 0
+            )
+            q = cfg.get('quantization') or cfg.get('quantization_config') or {}
+            if isinstance(q, dict) and q.get('bits'):
+                meta['quantization_bits'] = int(q['bits'])
+    except Exception:
+        pass
+    return meta
+
+
+def safe_model_path(path, backend: str = 'llama.cpp'):
+    """Validates a GGUF file path or, for MLX, a local safetensors directory under MODEL_DIR or HF repo ID."""
+    raw = str(path or '').strip()
+    if backend == 'mlx':
+        if HF_REPO_RE.fullmatch(raw) and not Path(raw).is_absolute():
+            # Allow HF repo ID passthrough unless it points to an existing local dir inside MODEL_DIR
+            local_cand = (MODEL_DIR / raw).resolve()
+            if local_cand.is_relative_to(MODEL_DIR) and is_hf_model_dir(local_cand):
+                return local_cand
+            return raw
+        p = Path(raw).expanduser().resolve()
+        if not p.is_relative_to(MODEL_DIR) or not is_hf_model_dir(p):
+            raise HTTPException(
+                400,
+                'Choose an existing MLX model directory (config.json + *.safetensors) under models/ or a valid Hugging Face repo ID (org/repo)',
+            )
+        return p
+    p = Path(raw).expanduser().resolve()
     if not p.is_relative_to(MODEL_DIR) or not p.is_file() or p.suffix.lower() != '.gguf':
         raise HTTPException(400, 'Choose an existing GGUF from the configured model directory')
     return p
@@ -638,6 +720,9 @@ def status():
         'managed_pid': managed_pid,
         'active': active,
         'health': health,
+        'apple_silicon': is_apple_silicon(),
+        'mlx_ready': bool(is_apple_silicon() and get_mlx_python().is_file()),
+        'proxy': proxy_status(),
         **system,
     }
 
@@ -852,6 +937,7 @@ def models():
                 is_mmproj = 'mmproj' in p.name.lower()
                 meta = get_gguf_metadata(p) if not is_mmproj else {}
                 found.append({
+                    'format': 'gguf',
                     'path': str(p),
                     'name': p.name,
                     'relative': p.relative_to(MODEL_DIR).as_posix(),
@@ -875,6 +961,42 @@ def models():
                 })
             if len(found) >= 500:
                 break
+        # Discover local HF/MLX safetensors model directories (reusable by mlx-lm, vLLM, SGLang)
+        seen_dirs: Set[Path] = set()
+        for cfg_file in sorted(MODEL_DIR.rglob('config.json')):
+            if len(found) >= 500:
+                break
+            d = cfg_file.parent
+            if d in seen_dirs or any(part.startswith('.') for part in d.relative_to(MODEL_DIR).parts):
+                continue
+            if is_hf_model_dir(d):
+                seen_dirs.add(d)
+                st = cfg_file.stat()
+                meta = get_hf_dir_metadata(d)
+                found.append({
+                    'format': 'mlx',
+                    'path': str(d),
+                    'name': d.name,
+                    'relative': d.relative_to(MODEL_DIR).as_posix(),
+                    'size_gb': meta['size_gb'],
+                    'size_bytes': meta['size_bytes'],
+                    'modified': datetime.fromtimestamp(st.st_mtime).isoformat(timespec='minutes'),
+                    'mmproj': False,
+                    'architecture': meta['architecture'],
+                    'context_length': meta['context_length'],
+                    'quantization_bits': meta['quantization_bits'],
+                    'nextn_predict_layers': 0,
+                    'block_count': meta['block_count'],
+                    'head_count_kv': meta['head_count_kv'],
+                    'key_length': 128,
+                    'value_length': 128,
+                    'full_attention_interval': 0,
+                    'sliding_window': 0,
+                    'full_attention_layers': 0,
+                    'swa_layers': 0,
+                    'loop_count': 0,
+                    'sibling_mmproj': None,
+                })
     return {'models': found, 'directory': str(MODEL_DIR)}
 
 
@@ -908,23 +1030,25 @@ def build_context_extension_flags(backend: str, preset: str, orig_ctx: int = 0) 
 
 
 def launch_backend_process(backend, path, params):
-    """Launch llama.cpp, koboldcpp, or ollama on port PORT with standard alias, parallel slot scaling, and binary flag probing."""
+    """Launch llama.cpp, koboldcpp, ollama, or mlx on port PORT with standard alias, parallel slot scaling, and binary flag probing."""
     global proc, log_handle
     sync_config()
     server_bin = get_llama_server_binary()
     kobold_bin = get_koboldcpp_binary()
     ollama_bin = get_ollama_binary()
+    mlx_py = get_mlx_python()
 
-    # Standardize alias to llamacpp / koboldcpp / ollama unless user explicitly customized it
+    # Standardize alias to llamacpp / koboldcpp / ollama / mlx unless user explicitly customized it
     std_alias = get_standard_alias(backend)
-    if not getattr(params, 'alias', '') or params.alias in ('local-qwen', 'llamacpp', 'koboldcpp', 'ollama'):
+    if not getattr(params, 'alias', '') or params.alias in ('local-qwen', 'llamacpp', 'koboldcpp', 'ollama', 'mlx'):
         params.alias = std_alias
 
     parallel_slots = max(1, int(getattr(params, 'parallel', 1) or 1))
     per_slot_ctx = int(getattr(params, 'context', 8192) or 8192)
     effective_ctx = per_slot_ctx * parallel_slots
 
-    meta = get_gguf_metadata(path)
+    is_gguf_path = isinstance(path, Path) and path.is_file() and path.suffix.lower() == '.gguf'
+    meta = get_gguf_metadata(path) if is_gguf_path else (get_hf_dir_metadata(path) if isinstance(path, Path) and path.is_dir() else {})
     arch = meta.get('architecture', '')
     orig_ctx = int(meta.get('context_length', 0) or 0)
     nextn_layers = int(meta.get('nextn_predict_layers', 0) or 0)
@@ -961,9 +1085,32 @@ def launch_backend_process(backend, path, params):
 
     key = rotate_api_key()
     lan = bool(getattr(params, 'lan_access', False))
-    bind_host = '127.0.0.1' if backend == 'ollama' or not lan else '0.0.0.0'
+    bind_host = '127.0.0.1' if backend in ('ollama', 'mlx') or not lan else '0.0.0.0'
 
-    if backend == 'koboldcpp':
+    if backend == 'mlx':
+        if not is_apple_silicon():
+            raise HTTPException(400, 'MLX backend requires Apple Silicon (macOS arm64).')
+        if not mlx_py.is_file():
+            raise HTTPException(400, f'mlx-lm not installed at {mlx_py}. Run setup on Apple Silicon first.')
+        mlx_max_tokens = max(1, int(getattr(params, 'mlx_max_tokens', 4096) or 4096))
+        args = [
+            str(mlx_py), '-m', 'mlx_lm.server',
+            '--model', str(path),
+            '--host', '127.0.0.1',
+            '--port', str(PORT),
+            '--max-tokens', str(mlx_max_tokens),
+            '--temp', str(params.temp),
+            '--top-p', str(params.top_p),
+        ]
+        draft_model = (getattr(params, 'mlx_draft_model', '') or '').strip()
+        if draft_model:
+            draft_ref = safe_model_path(draft_model, backend='mlx')
+            args.extend(['--draft-model', str(draft_ref)])
+        if getattr(params, 'mlx_trust_remote_code', False):
+            args.append('--trust-remote-code')
+        args.extend(custom_args)
+
+    elif backend == 'koboldcpp':
         if not kobold_bin.is_file():
             raise HTTPException(400, f'koboldcpp not found at {kobold_bin}')
         supported = get_binary_supported_flags(kobold_bin)
@@ -1106,7 +1253,7 @@ def launch_backend_process(backend, path, params):
     log_handle.write(f'[COMMAND] {cmd_str}\n')
     log_handle.flush()
 
-    bin_target = Path(args[1] if len(args) > 1 and args[0] == sys.executable else args[0]).resolve()
+    bin_target = Path(args[1] if len(args) > 1 and args[0] == sys.executable and args[1] != '-m' else args[0]).resolve()
     bin_parent = str(bin_target.parent)
     env = build_binary_env(bin_target)
     if backend == 'ollama':
@@ -1132,10 +1279,12 @@ def launch_backend_process(backend, path, params):
             500,
             f"{backend} exited immediately (code {exit_code}). Check Server Console Logs for details."
         )
+    display_name = path.name if isinstance(path, Path) else str(path)
     runtime_state['active'] = {
         'backend': backend,
-        'name': path.name,
+        'name': display_name,
         'path': str(path),
+        'upstream_model': str(path) if backend == 'mlx' else None,
         'alias': params.alias,
         'layers': params.layers,
         'context': per_slot_ctx,
@@ -1156,12 +1305,16 @@ def launch_backend_process(backend, path, params):
         'repeat_penalty': params.repeat_penalty,
         'main_gpu': params.main_gpu,
         'split_mode': params.split_mode,
+        'lan_access': lan,
         'mtp_mode': mtp_mode,
         'mtp_active': mtp_active,
         'spec_draft_n_max': spec_draft_n_max,
         'spec_draft_p_min': spec_draft_p_min,
         'mmproj_mode': mmproj_mode,
         'mmproj_path': sibling_mmproj.get('path') if (mmproj_mode == 'auto' and sibling_mmproj) else None,
+        'mlx_max_tokens': int(getattr(params, 'mlx_max_tokens', 4096) or 4096),
+        'mlx_draft_model': (getattr(params, 'mlx_draft_model', '') or '').strip(),
+        'mlx_trust_remote_code': bool(getattr(params, 'mlx_trust_remote_code', False)),
         'custom_flags': ' '.join(custom_args),
         'spec_auto_disabled': stripped_spec,
     }
@@ -1169,21 +1322,41 @@ def launch_backend_process(backend, path, params):
     return args
 
 
-def _sync_external_harnesses(alias: str, context: int, expected_key: Optional[str], backend: str = 'llama.cpp') -> None:
+def _sync_external_harnesses(
+    alias: str,
+    context: int,
+    expected_key: Optional[str],
+    backend: str = 'llama.cpp',
+    upstream_model: Optional[str] = None,
+    lan_access: bool = False,
+) -> None:
     """Starts LiteLLM proxy directly on deploy and syncs external Claude/Codex configs."""
     cfg = load_config()
     selected = set(get_selected_agents(cfg))
     agents = cfg.get('agents', {})
     want_claude = 'claude' in selected or bool(agents.get('claude_installed'))
     want_codex = 'codex' in selected or bool(agents.get('codex_installed'))
-    if not (want_claude or want_codex):
+    want_opencode = 'opencode' in selected or bool(agents.get('opencode_installed'))
+    need_mlx_proxy = backend == 'mlx' and (lan_access or want_opencode or want_claude or want_codex)
+    if not (want_claude or want_codex or need_mlx_proxy):
         return
 
     key = expected_key or ''
     proxy_url: Optional[str] = None
-    if want_claude or backend != 'llama.cpp':
+    proxy_bind = '0.0.0.0' if (backend == 'mlx' and lan_access) else '127.0.0.1'
+    if want_claude or backend != 'llama.cpp' or need_mlx_proxy:
         try:
-            proxy_url = ensure_litellm_proxy(f'http://127.0.0.1:{PORT}', PORT, alias, key)
+            if backend == 'mlx':
+                proxy_url = ensure_litellm_proxy(
+                    f'http://127.0.0.1:{PORT}',
+                    PORT,
+                    alias,
+                    key,
+                    upstream_model=upstream_model,
+                    bind_host=proxy_bind,
+                )
+            else:
+                proxy_url = ensure_litellm_proxy(f'http://127.0.0.1:{PORT}', PORT, alias, key)
         except Exception as exc:
             print(f'[harness-sync] LiteLLM proxy start failed: {exc}', flush=True)
 
@@ -1207,7 +1380,7 @@ def _sync_external_harnesses(alias: str, context: int, expected_key: Optional[st
 
 @app.post('/api/start')
 def start(params: Deploy):
-    path = safe_model_path(params.path)
+    path = safe_model_path(params.path, backend=params.backend)
     with lock:
         if alive():
             raise HTTPException(409, 'A server started by this dashboard is already running. Stop it first.')
@@ -1240,14 +1413,18 @@ def start(params: Deploy):
             'last_spec_draft_n_max': params.spec_draft_n_max,
             'last_spec_draft_p_min': params.spec_draft_p_min,
             'last_mmproj_mode': params.mmproj_mode,
+            'last_mlx_max_tokens': params.mlx_max_tokens,
+            'last_mlx_draft_model': params.mlx_draft_model,
+            'last_mlx_trust_remote_code': params.mlx_trust_remote_code,
             'last_custom_flags': ' '.join(sanitize_managed_custom_flags(params.custom_flags.split())),
         })
         cfg_now = load_config()
+        oc_port = PORT + PROXY_PORT_OFFSET if params.backend == 'mlx' else PORT
         if 'opencode' in get_selected_agents(cfg_now) or cfg_now.get('agents', {}).get('opencode_installed'):
-            write_opencode_config(None, params.alias, PORT, context_limit=params.context)
+            write_opencode_config(None, params.alias, oc_port, context_limit=params.context)
         threading.Thread(
             target=_sync_external_harnesses,
-            args=(params.alias, params.context, get_current_api_key(), params.backend),
+            args=(params.alias, params.context, get_current_api_key(), params.backend, str(path) if params.backend == 'mlx' else None, params.lan_access),
             daemon=True,
             name='harness-sync',
         ).start()
@@ -1299,24 +1476,43 @@ def clear_logs(source: str = 'engine'):
 
 
 @app.get('/api/hf/search')
-def hf_search(q: str = 'Qwen3.5', limit: int = 20):
+def hf_search(q: str = 'Qwen3.5', limit: int = 20, format: str = 'gguf'):
     limit = max(1, min(limit, 50))
-    query = urllib.parse.urlencode({'search': q, 'limit': limit, 'sort': 'downloads', 'direction': -1, 'filter': 'gguf'})
+    hf_filter = 'mlx' if format == 'mlx' else 'gguf'
+    query = urllib.parse.urlencode({'search': q, 'limit': limit, 'sort': 'downloads', 'direction': -1, 'filter': hf_filter})
     try:
         result = http_json('https://huggingface.co/api/models?' + query, timeout=14)
-        return {'models': [{'id': r.get('id'), 'downloads': r.get('downloads', 0), 'likes': r.get('likes', 0), 'private': r.get('private', False), 'gated': r.get('gated', False)} for r in result]}
+        return {'models': [{'id': r.get('id'), 'downloads': r.get('downloads', 0), 'likes': r.get('likes', 0), 'private': r.get('private', False), 'gated': r.get('gated', False)} for r in result], 'format': hf_filter}
     except Exception as e:
         raise HTTPException(502, f'Hugging Face query failed: {e}')
 
 
+def _is_mlx_snapshot_file(rel_path: str) -> bool:
+    """Returns True for weight, config, and tokenizer files required in an MLX snapshot."""
+    low = rel_path.lower()
+    if low.startswith('.') or '/.' in low or low.endswith(('.md', '.txt', '.gitattributes')):
+        return False
+    return low.endswith((
+        '.safetensors', '.json', '.tiktoken', '.model', '.vocab', '.merges', '.py',
+    ))
+
+
 @app.get('/api/hf/files')
-def hf_files(repo: str):
+def hf_files(repo: str, format: str = 'gguf'):
     if not re.fullmatch(r'[\w.-]+/[\w.-]+', repo):
         raise HTTPException(400, 'Invalid repo id')
     try:
         result = http_json('https://huggingface.co/api/models/' + repo + '/tree/main?recursive=true&expand=false', timeout=20)
+        if format == 'mlx':
+            files = [
+                {'filename': f.get('path'), 'size_gb': round((f.get('size') or 0) / 1e9, 2), 'size_bytes': f.get('size') or 0}
+                for f in result
+                if f.get('type', 'file') == 'file' and _is_mlx_snapshot_file(f.get('path', ''))
+            ]
+            total_bytes = sum(f['size_bytes'] for f in files)
+            return {'files': files, 'format': 'mlx', 'total_bytes': total_bytes, 'total_gb': round(total_bytes / 1e9, 2)}
         files = [{'filename': f.get('path'), 'size_gb': round((f.get('size') or 0) / 1e9, 2), 'size_bytes': f.get('size') or 0} for f in result if f.get('path', '').lower().endswith('.gguf')]
-        return {'files': files}
+        return {'files': files, 'format': 'gguf'}
     except Exception as e:
         raise HTTPException(502, f'Hugging Face file listing failed: {e}')
 
@@ -1325,10 +1521,80 @@ def hf_files(repo: str):
 def hf_download(d: Download):
     if not re.fullmatch(r'[\w.-]+/[\w.-]+', d.repo):
         raise HTTPException(400, 'Invalid repo id')
+
+    dest_dir = MODEL_DIR / d.repo.replace('/', '__')
+
+    if d.format == 'mlx':
+        dl_id = f"{d.repo}:mlx-snapshot"
+        with lock:
+            if dl_id in downloads and downloads[dl_id]['state'] == 'downloading':
+                raise HTTPException(409, 'Download already running')
+            downloads[dl_id] = {
+                'id': dl_id, 'repo': d.repo, 'filename': '(MLX snapshot)', 'format': 'mlx',
+                'dest': str(dest_dir), 'state': 'downloading',
+                'received': 0, 'total': 0, 'speed_mb_s': 0,
+                'started': datetime.now().isoformat(), 'error': None,
+            }
+            save_downloads()
+
+        def mlx_worker():
+            try:
+                tree = http_json('https://huggingface.co/api/models/' + d.repo + '/tree/main?recursive=true&expand=false', timeout=25)
+                items = [
+                    (f.get('path', ''), int(f.get('size') or 0))
+                    for f in tree
+                    if f.get('type', 'file') == 'file' and _is_mlx_snapshot_file(f.get('path', ''))
+                ]
+                if not items:
+                    raise RuntimeError('No MLX model files found in repository')
+                total = sum(sz for _, sz in items)
+                with lock:
+                    downloads[dl_id]['total'] = total
+                    save_downloads()
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                t0 = time.time()
+                received = 0
+                buf_size = 1024 * 1024
+                for rel_path, _sz in items:
+                    rel_clean = Path(rel_path)
+                    if rel_clean.is_absolute() or '..' in rel_clean.parts:
+                        continue
+                    target = (dest_dir / rel_clean).resolve()
+                    if not target.is_relative_to(dest_dir.resolve()):
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    part_path = target.with_name(target.name + '.part')
+                    url = f"https://huggingface.co/{d.repo}/resolve/main/{urllib.parse.quote(rel_path)}"
+                    req = urllib.request.Request(url, headers={'User-Agent': 'llmCode/1.0'})
+                    with urllib.request.urlopen(req, timeout=30) as resp, open(part_path, 'wb') as f:
+                        while True:
+                            chunk = resp.read(buf_size)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            received += len(chunk)
+                            elapsed = max(0.1, time.time() - t0)
+                            with lock:
+                                downloads[dl_id]['received'] = received
+                                downloads[dl_id]['speed_mb_s'] = round((received / elapsed) / 1e6, 2)
+                    os.replace(part_path, target)
+                with lock:
+                    downloads[dl_id]['state'] = 'complete'
+                    downloads[dl_id]['completed'] = datetime.now().isoformat()
+                    save_downloads()
+            except Exception as e:
+                with lock:
+                    downloads[dl_id]['state'] = 'error'
+                    downloads[dl_id]['error'] = str(e)
+                    save_downloads()
+
+        t = threading.Thread(target=mlx_worker, daemon=True)
+        t.start()
+        return {'ok': True, 'id': dl_id, 'message': 'MLX snapshot download started in background'}
+
     if not d.filename.lower().endswith('.gguf') or '/' in d.filename or '\\' in d.filename:
         raise HTTPException(400, 'Invalid filename (must be GGUF filename without subdirectories)')
 
-    dest_dir = MODEL_DIR / d.repo.replace('/', '__')
     dest_path = dest_dir / d.filename
 
     dl_id = f"{d.repo}:{d.filename}"
@@ -1336,7 +1602,7 @@ def hf_download(d: Download):
         if dl_id in downloads and downloads[dl_id]['state'] == 'downloading':
             raise HTTPException(409, 'Download already running')
         downloads[dl_id] = {
-            'id': dl_id, 'repo': d.repo, 'filename': d.filename,
+            'id': dl_id, 'repo': d.repo, 'filename': d.filename, 'format': 'gguf',
             'dest': str(dest_path), 'state': 'downloading',
             'received': 0, 'total': 0, 'speed_mb_s': 0,
             'started': datetime.now().isoformat(), 'error': None,
@@ -1678,7 +1944,7 @@ def launch_harness_by_id(harness_id: str, params: HarnessLaunch) -> Dict[str, An
         raise HTTPException(400, 'No supported terminal emulator found')
 
     std_alias = get_standard_alias(params.backend)
-    if not params.alias or params.alias in ('local-qwen', 'llamacpp', 'koboldcpp', 'ollama'):
+    if not params.alias or params.alias in ('local-qwen', 'llamacpp', 'koboldcpp', 'ollama', 'mlx'):
         params.alias = std_alias
 
     with lock:
@@ -1687,7 +1953,7 @@ def launch_harness_by_id(harness_id: str, params: HarnessLaunch) -> Dict[str, An
             model_path = params.model_path or load_settings().get('last_model_path', '')
             if not model_path:
                 raise HTTPException(400, 'No model selected and no last-used model found. Pick a model first.')
-            path = safe_model_path(model_path)
+            path = safe_model_path(model_path, backend=params.backend)
             launch_backend_process(params.backend, path, params)
 
     save_settings({
@@ -1732,8 +1998,17 @@ def launch_harness_by_id(harness_id: str, params: HarnessLaunch) -> Dict[str, An
     warning_msg = None
     procs = harness_procs.setdefault(harness_id, [])
 
+    active_info = runtime_state.get('active') or {}
+    active_backend = active_info.get('backend', params.backend)
+    upstream_model = active_info.get('upstream_model') if active_backend == 'mlx' else None
+    proxy_bind = '0.0.0.0' if (active_backend == 'mlx' and active_info.get('lan_access')) else '127.0.0.1'
+
     if harness_id == 'opencode':
-        write_opencode_config(project, params.alias, PORT, rag_context_file=rag_file, context_limit=params.context)
+        oc_port = PORT
+        if active_backend == 'mlx':
+            ensure_litellm_proxy(f'http://127.0.0.1:{PORT}', PORT, params.alias, curr_api_key, upstream_model=upstream_model, bind_host=proxy_bind)
+            oc_port = PORT + PROXY_PORT_OFFSET
+        write_opencode_config(project, params.alias, oc_port, rag_context_file=rag_file, context_limit=params.context)
         oc_bin = cfg.get('agents', {}).get('opencode') or 'npx @opencode/cli@latest'
         cmd = (f'"{oc_bin}"' if ' ' in str(oc_bin) and not str(oc_bin).startswith('npx ') else f'{oc_bin}') + ' --auto'
         if params.restore_history:
@@ -1749,7 +2024,7 @@ def launch_harness_by_id(harness_id: str, params: HarnessLaunch) -> Dict[str, An
         claude_bin = cfg.get('agents', {}).get('claude')
         if not claude_bin:
             raise HTTPException(400, 'Claude Code binary not found in venv or PATH. Run setup first.')
-        base_url, ep_mode = resolve_base_url('anthropic', PORT, params.alias, curr_api_key)
+        base_url, ep_mode = resolve_base_url('anthropic', PORT, params.alias, curr_api_key, upstream_model=upstream_model, bind_host=proxy_bind)
         warning_msg = context_warning('claude', params.context)
         write_claude_settings(HOME, base_url, params.alias, context=params.context)
         write_claude_mcp_config(HOME)
@@ -1769,7 +2044,7 @@ def launch_harness_by_id(harness_id: str, params: HarnessLaunch) -> Dict[str, An
         codex_bin = cfg.get('agents', {}).get('codex')
         if not codex_bin:
             raise HTTPException(400, 'Codex binary not found in venv or PATH. Run setup first.')
-        base_url, ep_mode = resolve_base_url('responses', PORT, params.alias, curr_api_key)
+        base_url, ep_mode = resolve_base_url('responses', PORT, params.alias, curr_api_key, upstream_model=upstream_model, bind_host=proxy_bind)
         warning_msg = context_warning('codex', params.context)
         write_codex_profile(HOME, base_url, params.alias, context=params.context)
         write_codex_default_config(HOME, base_url, params.alias, context=params.context)

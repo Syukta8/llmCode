@@ -6,11 +6,14 @@ Provides a single interface for setup, downloading, serving, dashboard
 daemon lifecycle, and stopping services across Windows, Linux, and macOS.
 """
 import argparse
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -31,7 +34,9 @@ from src.common.paths import (
     build_binary_env,
     get_koboldcpp_binary,
     get_llama_server_binary,
+    get_mlx_python,
     get_ollama_binary,
+    is_apple_silicon,
     sync_config,
 )
 from src.common.process import (
@@ -326,14 +331,87 @@ def cmd_check_update(args):
     return 0
 
 
+def _download_mlx_snapshot(repo: str, dest_dir: Path) -> int:
+    """Downloads an HF MLX safetensors repository snapshot into dest_dir."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Downloading MLX snapshot {repo} -> {dest_dir} ...")
+    try:
+        from huggingface_hub import snapshot_download
+        snapshot_download(repo_id=repo, local_dir=str(dest_dir))
+        print(f"Download complete: {dest_dir}")
+        return 0
+    except Exception:
+        pass
+
+    tree_url = f"https://huggingface.co/api/models/{repo}/tree/main?recursive=true&expand=false"
+    req = urllib.request.Request(tree_url, headers={'User-Agent': 'llmCode/1.0'})
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        tree = json.loads(resp.read(3_000_000))
+    items = [
+        f.get('path', '')
+        for f in tree
+        if f.get('type', 'file') == 'file'
+        and f.get('path', '').lower().endswith(('.safetensors', '.json', '.tiktoken', '.model', '.vocab', '.merges', '.py'))
+        and not f.get('path', '').startswith('.')
+    ]
+    if not items:
+        print(f"Error: No MLX model files found in {repo}.")
+        return 1
+
+    for rel_path in items:
+        rel_clean = Path(rel_path)
+        if rel_clean.is_absolute() or '..' in rel_clean.parts:
+            continue
+        target = (dest_dir / rel_clean).resolve()
+        if not target.is_relative_to(dest_dir.resolve()):
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part_path = target.with_name(target.name + '.part')
+        url = f"https://huggingface.co/{repo}/resolve/main/{urllib.parse.quote(rel_path)}"
+        print(f"  - {rel_path}")
+        file_req = urllib.request.Request(url, headers={'User-Agent': 'llmCode/1.0'})
+        with urllib.request.urlopen(file_req, timeout=30) as resp, open(part_path, 'wb') as f:
+            shutil.copyfileobj(resp, f)
+        os.replace(part_path, target)
+
+    print(f"Download complete: {dest_dir}")
+    return 0
+
+
 def cmd_download(args):
-    """Download recommended models or Hugging Face GGUF files."""
+    """Download recommended models or Hugging Face GGUF / MLX repositories."""
     sync_config()
+    fmt = getattr(args, 'format', 'auto') or 'auto'
+    MLX_MODELS = {
+        '4b': 'mlx-community/Qwen2.5-Coder-3B-Instruct-4bit',
+        '7b': 'mlx-community/Qwen2.5-Coder-7B-Instruct-4bit',
+        '14b': 'mlx-community/Qwen2.5-Coder-14B-Instruct-4bit',
+    }
     MODELS = {
         '4b': ('Qwen/Qwen2.5-Coder-7B-Instruct-GGUF', 'qwen2.5-coder-7b-instruct-q4_k_m.gguf'),
         '7b': ('Qwen/Qwen2.5-Coder-7B-Instruct-GGUF', 'qwen2.5-coder-7b-instruct-q4_k_m.gguf'),
         '14b': ('Qwen/Qwen2.5-Coder-14B-Instruct-GGUF', 'qwen2.5-coder-14b-instruct-q4_0.gguf'),
     }
+
+    is_mlx = fmt == 'mlx' or (
+        fmt == 'auto'
+        and not args.filename
+        and (
+            (args.repo and 'mlx' in args.repo.lower())
+            or (re.fullmatch(r'[\w.-]+/[\w.-]+', args.model or '') and 'mlx' in args.model.lower())
+        )
+    )
+
+    if is_mlx:
+        repo = args.repo or MLX_MODELS.get(args.model.lower(), args.model if re.fullmatch(r'[\w.-]+/[\w.-]+', args.model or '') else '')
+        if not repo or not re.fullmatch(r'[\w.-]+/[\w.-]+', repo):
+            print(f"Unknown MLX preset '{args.model}'. Choose from: 4b, 7b, 14b, or pass --repo org/repo --format mlx.")
+            return 1
+        dest_dir = MODEL_DIR / repo.replace('/', '__')
+        if (dest_dir / 'config.json').is_file() and any(dest_dir.glob('*.safetensors')):
+            print(f"MLX model already exists at: {dest_dir}")
+            return 0
+        return _download_mlx_snapshot(repo, dest_dir)
 
     repo, filename = MODELS.get(args.model.lower(), (args.repo, args.filename))
     if not repo or not filename:
@@ -378,9 +456,71 @@ def _has_cli_flag(raw_args, flag: str) -> bool:
     return any(a == flag or a.startswith(f'{flag}=') for a in raw_args)
 
 
+def _serve_mlx(args):
+    """Serve a local MLX safetensors directory or HF repo ID via mlx_lm.server on Apple Silicon."""
+    if not is_apple_silicon():
+        print("Error: MLX backend requires Apple Silicon (macOS arm64).")
+        return 1
+    mlx_py = get_mlx_python()
+    if not mlx_py.is_file():
+        print(f"Error: mlx-lm not installed at {mlx_py}. Run 'python llmcode.py setup' first.")
+        return 1
+
+    host = getattr(args, 'host', '127.0.0.1')
+    if host not in ('127.0.0.1', 'localhost'):
+        print("Notice: mlx_lm.server has no built-in API key auth; forcing bind host to 127.0.0.1. Use llm-dash LAN proxy for authenticated LAN access.")
+
+    mlx_dirs = [
+        cfg.parent for cfg in sorted(MODEL_DIR.rglob('config.json'))
+        if any(cfg.parent.glob('*.safetensors'))
+    ]
+    model_ref = None
+    if args.model:
+        for d in mlx_dirs:
+            if args.model.lower() in d.name.lower():
+                model_ref = str(d)
+                break
+        if not model_ref and re.fullmatch(r'[\w.-]+/[\w.-]+', args.model.strip()):
+            model_ref = args.model.strip()
+    if not model_ref:
+        if not mlx_dirs:
+            print("No MLX models found in models/. Run 'python llmcode.py download 7b --format mlx' or pass a Hugging Face repo ID.")
+            return 1
+        model_ref = str(mlx_dirs[0])
+
+    max_tokens = int(getattr(args, 'max_tokens', 4096) or 4096)
+    print(f"Serving MLX model: {model_ref}")
+    print(f"Max Tokens: {max_tokens} | Temp: {args.temp} | Top-p: {args.top_p} | Port: {args.port}")
+
+    cmd = [
+        str(mlx_py), '-m', 'mlx_lm.server',
+        '--model', model_ref,
+        '--host', '127.0.0.1',
+        '--port', str(args.port),
+        '--max-tokens', str(max_tokens),
+        '--temp', str(args.temp),
+        '--top-p', str(args.top_p),
+    ]
+    draft = (getattr(args, 'draft_model', '') or '').strip()
+    if draft:
+        cmd.extend(['--draft-model', draft])
+    if getattr(args, 'trust_remote_code', False):
+        cmd.append('--trust-remote-code')
+    raw_extra = [c for c in args.custom_flags.split() if c.strip()] if args.custom_flags else []
+    cmd.extend(raw_extra)
+
+    try:
+        subprocess.run(cmd, cwd=str(mlx_py.resolve().parent), env=build_binary_env(mlx_py))
+    except KeyboardInterrupt:
+        print("\nServer stopped.")
+    return 0
+
+
 def cmd_serve(args):
-    """Serve a local GGUF model via llama-server."""
+    """Serve a local GGUF model via llama-server or MLX model via mlx_lm.server."""
     sync_config()
+    if getattr(args, 'backend', 'llama.cpp') == 'mlx':
+        return _serve_mlx(args)
     llama_bin = get_llama_server_binary()
     if not llama_bin.is_file():
         print(f"Error: llama-server binary not found at {llama_bin}. Run setup first.")
@@ -696,15 +836,17 @@ def main():
     p_check.set_defaults(func=cmd_check_update)
 
     # download
-    p_dl = subparsers.add_parser("download", help="Download GGUF model")
-    p_dl.add_argument("model", nargs="?", default="7b", help="Preset: 4b, 7b, 14b")
+    p_dl = subparsers.add_parser("download", help="Download GGUF or MLX model")
+    p_dl.add_argument("model", nargs="?", default="7b", help="Preset: 4b, 7b, 14b, or HF repo ID")
     p_dl.add_argument("--repo", default="", help="Hugging Face repo ID")
     p_dl.add_argument("--filename", default="", help="GGUF filename")
+    p_dl.add_argument("--format", default="auto", choices=["auto", "gguf", "mlx"], help="Model format (auto, gguf, mlx)")
     p_dl.set_defaults(func=cmd_download)
 
     # serve
-    p_serve = subparsers.add_parser("serve", help="Run llama-server")
-    p_serve.add_argument("model", nargs="?", default="", help="Model name or substring")
+    p_serve = subparsers.add_parser("serve", help="Run llama-server or mlx_lm.server")
+    p_serve.add_argument("model", nargs="?", default="", help="Model name, substring, or HF repo ID (for MLX)")
+    p_serve.add_argument("--backend", default="llama.cpp", choices=["llama.cpp", "mlx"], help="Backend engine (llama.cpp or mlx)")
     p_serve.add_argument("--layers", type=int, default=8, help="GPU layers to offload")
     p_serve.add_argument("--context", type=int, default=8192, help="Per-slot context size")
     p_serve.add_argument("--parallel", type=int, default=1, help="Parallel decoding slots (--parallel N)")
@@ -712,6 +854,9 @@ def main():
     p_serve.add_argument("--threads-batch", type=int, default=6, help="CPU threads for batch processing")
     p_serve.add_argument("--batch", type=int, default=2048, help="Batch size")
     p_serve.add_argument("--ubatch", type=int, default=256, help="Physical micro-batch size")
+    p_serve.add_argument("--max-tokens", type=int, default=4096, help="Max generation tokens (MLX backend)")
+    p_serve.add_argument("--draft-model", default="", help="Speculative decoding draft model path or repo ID (MLX backend)")
+    p_serve.add_argument("--trust-remote-code", action="store_true", help="Allow custom tokenizer/model code (MLX backend)")
     p_serve.add_argument("--temp", type=float, default=0.2, help="Sampling temperature")
     p_serve.add_argument("--top-p", type=float, default=0.95, help="Top-p sampling")
     p_serve.add_argument("--top-k", type=int, default=40, help="Top-k sampling")

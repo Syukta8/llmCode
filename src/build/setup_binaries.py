@@ -32,8 +32,11 @@ from src.common.paths import (
     get_executable_name,
     get_koboldcpp_binary,
     get_llama_server_binary,
+    get_mlx_python,
+    get_mlx_venv_dir,
     get_ollama_binary,
     get_platform_name,
+    is_apple_silicon,
     load_hardware,
     parse_version_tuple,
     save_hardware,
@@ -2078,6 +2081,34 @@ def render_desktop_entry(repo_root: Path = REPO_ROOT) -> Optional[Path]:
         return None
 
 
+def install_mlx_lm(upgrade: bool = False) -> bool:
+    """Installs or upgrades mlx-lm inside the isolated bin/macos/mlx-venv on Apple Silicon."""
+    if not is_apple_silicon():
+        print("Skipping mlx-lm: requires Apple Silicon (macOS arm64).")
+        return False
+
+    venv_dir = get_mlx_venv_dir()
+    venv_py = venv_dir / 'bin' / 'python3'
+    try:
+        if not venv_py.is_file():
+            venv_dir.parent.mkdir(parents=True, exist_ok=True)
+            print(f"Creating isolated MLX virtualenv at {venv_dir} ...")
+            subprocess.run([sys.executable, '-m', 'venv', str(venv_dir)], check=True)
+
+        pip_cmd = [str(venv_py), '-m', 'pip', 'install']
+        if upgrade:
+            pip_cmd.append('--upgrade')
+        print("Installing mlx-lm into bin/macos/mlx-venv ...")
+        subprocess.run([str(venv_py), '-m', 'pip', 'install', '--upgrade', 'pip'], check=True)
+        subprocess.run(pip_cmd + ['mlx-lm'], check=True)
+        subprocess.run([str(venv_py), '-c', 'import mlx_lm'], check=True, capture_output=True)
+        print(f"mlx-lm ready at {venv_py}")
+        return True
+    except Exception as e:
+        print(f"Error installing mlx-lm: {e}")
+        return False
+
+
 # ==============================================================================
 # Full Uninstaller (--uninstall)
 # ==============================================================================
@@ -2235,6 +2266,23 @@ def main(non_interactive: bool = False, uninstall: bool = False):
         if not download_prebuilt_ollama():
             failed_engines.append('ollama')
 
+    if is_apple_silicon():
+        mlx_py = get_mlx_python()
+        mlx_note = f" [Already present at {mlx_py}]" if mlx_py.is_file() else " [Not installed]"
+        print(f"\nBackend Engine: mlx (mlx-lm, Apple Silicon){mlx_note}")
+        print("  [1] Install / upgrade mlx-lm in isolated bin/macos/mlx-venv")
+        print("  [2] Skip (keep current)")
+        mlx_default = '2' if mlx_py.is_file() else '1'
+        mlx_choice = _prompt_choice(
+            "Choose action for mlx (1/2)",
+            ['1', '2'],
+            default=mlx_default,
+            non_interactive=non_interactive,
+        )
+        if mlx_choice == '1':
+            if not install_mlx_lm(upgrade=mlx_py.is_file()):
+                failed_engines.append('mlx')
+
     # 5. Install CLI coding agents (OpenCode, Claude Code & Codex) inside llm-dash .venv
     venv_py = REPO_ROOT / 'src' / 'LLMServer' / '.venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python3')
     py_exe = str(venv_py) if venv_py.is_file() else sys.executable
@@ -2260,6 +2308,8 @@ def main(non_interactive: bool = False, uninstall: bool = False):
     print(f"  llama.cpp        : {cfg['binaries']['llama_cpp']} (ready={cfg['binaries']['llama_cpp_exists']})")
     print(f"  koboldcpp        : {cfg['binaries']['koboldcpp']} (ready={cfg['binaries']['koboldcpp_exists']})")
     print(f"  ollama           : {cfg['binaries']['ollama']} (ready={cfg['binaries']['ollama_exists']})")
+    if is_apple_silicon() or cfg['binaries'].get('mlx_exists'):
+        print(f"  mlx (mlx-lm)     : {cfg['binaries']['mlx_python']} (ready={cfg['binaries']['mlx_exists']})")
     for name in ('opencode', 'claude', 'codex'):
         print(f"  {name + ' (.venv)':<17}: {cfg['agents'].get(name) or 'not installed'}")
 

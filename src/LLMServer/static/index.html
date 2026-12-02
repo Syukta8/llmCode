@@ -387,11 +387,12 @@
 
     <div class="form-grid" style="margin-bottom: 16px;">
       <div class="field" style="grid-column: span 2;">
-        <label>Selected GGUF Model <span id="modelMetaBadges" style="display:inline-flex; gap:6px; margin-left:6px;"></span></label>
+        <label id="selectedModelLabel">Selected GGUF Model <span id="modelMetaBadges" style="display:inline-flex; gap:6px; margin-left:6px;"></span></label>
         <div style="display: flex; gap: 8px;">
           <select id="chosenModel" class="mono" onchange="onModelSelectionChange()"></select>
           <button class="subtle" onclick="loadModels()">Scan</button>
         </div>
+        <input id="mlxRepoInput" class="mono" style="display:none; margin-top:6px;" placeholder="Or enter Hugging Face MLX repo ID (e.g. mlx-community/Qwen2.5-Coder-7B-Instruct-4bit)" oninput="updateVramAndMtpAdvisory()">
       </div>
       <div class="field">
         <label>Backend Engine</label>
@@ -399,6 +400,7 @@
           <option value="llama.cpp" selected>llama.cpp (Standard / High-perf)</option>
           <option value="koboldcpp">KoboldCpp (Enhanced Context / CUDA)</option>
           <option value="ollama">Ollama (Modelfile / Host)</option>
+          <option value="mlx" id="mlxBackendOpt">MLX (mlx-lm · Apple Silicon)</option>
         </select>
       </div>
       <div class="field">
@@ -409,11 +411,11 @@
 
     <!-- Quick Parameters -->
     <div class="form-grid">
-      <div class="field">
+      <div class="field gguf-only-field">
         <label>GPU Layers Offload (-ngl)</label>
         <input id="layers" type="number" min="0" max="999" value="8">
       </div>
-      <div class="field">
+      <div class="field gguf-only-field">
         <label>Context Size (-c per slot)</label>
         <div style="display:flex; gap:6px;">
           <select id="context" onchange="onContextSelectChange()" style="flex:1;">
@@ -431,7 +433,7 @@
           <input id="contextCustom" type="number" min="512" max="1048576" step="512" value="8192" style="display:none; width:110px;" oninput="onCustomContextInput()" placeholder="Tokens">
         </div>
       </div>
-      <div class="field">
+      <div class="field gguf-only-field">
         <label>Parallel Slots (--parallel) <span id="totalKvBadge" class="badge">KV: 8K</span></label>
         <select id="parallel" onchange="onParallelChange()">
           <option value="1" selected>1 Slot (Single Agent / MTP OK)</option>
@@ -441,9 +443,24 @@
           <option value="16">16 Slots (Batch Pipeline)</option>
         </select>
       </div>
-      <div class="field">
+      <div class="field gguf-only-field">
         <label>CPU Threads (-t)</label>
         <input id="threads" type="number" min="1" max="256" value="4">
+      </div>
+      <div class="field mlx-only-field" style="display:none;">
+        <label>Max Tokens (--max-tokens) <span id="mlxRamBadge" class="badge">Unified RAM</span></label>
+        <input id="mlxMaxTokens" type="number" min="1" max="1048576" step="256" value="4096" oninput="updateVramAndMtpAdvisory()">
+      </div>
+      <div class="field mlx-only-field" style="display:none;">
+        <label>Draft Model (--draft-model)</label>
+        <input id="mlxDraftModel" class="mono" placeholder="Optional path or HF repo ID">
+      </div>
+      <div class="field mlx-only-field" style="display:none;">
+        <label>Trust Remote Code</label>
+        <select id="mlxTrustRemoteCode">
+          <option value="false" selected>OFF (Safe default)</option>
+          <option value="true">ON (--trust-remote-code)</option>
+        </select>
       </div>
       <div class="field">
         <label>Sampling Temp (--temp)</label>
@@ -456,15 +473,15 @@
       <summary>Performance & Batching Flags</summary>
       <div class="content">
         <div class="form-grid">
-          <div class="field">
+          <div class="field gguf-only-field">
             <label>Batch Threads (--threads-batch)</label>
             <input id="threads_batch" type="number" min="1" max="256" value="6">
           </div>
-          <div class="field">
+          <div class="field gguf-only-field">
             <label>Prompt Batch Size (-b)</label>
             <input id="batch" type="number" min="32" max="16384" step="128" value="2048">
           </div>
-          <div class="field">
+          <div class="field gguf-only-field">
             <label>Micro-Batch Size (-ub)</label>
             <select id="ubatch">
               <option value="128">128 (Ultra low VRAM)</option>
@@ -473,14 +490,14 @@
               <option value="1024">1024 (Max throughput)</option>
             </select>
           </div>
-          <div class="field">
+          <div class="field gguf-only-field">
             <label>Flash Attention (-fa)</label>
             <select id="flashAttn">
               <option value="on" selected>ON (Recommended)</option>
               <option value="off">OFF</option>
             </select>
           </div>
-          <div class="field">
+          <div class="field gguf-only-field">
             <label>KV Cache Precision (-ctk/-ctv)</label>
             <select id="kvCache" onchange="updateVramAndMtpAdvisory()">
               <option value="q8_0" selected>q8_0 (Save 50% VRAM, no loss)</option>
@@ -488,7 +505,7 @@
               <option value="f16">f16 (Uncompressed 16-bit)</option>
             </select>
           </div>
-          <div class="field">
+          <div class="field gguf-only-field">
             <label>Context Extension (RoPE / YaRN)</label>
             <select id="contextExtend" onchange="onContextExtendChange()">
               <option value="none" selected>Default (1x Native Context)</option>
@@ -498,7 +515,7 @@
               <option value="yarn_8x">8x YaRN</option>
             </select>
           </div>
-          <div class="field">
+          <div class="field gguf-only-field">
             <label>Workspace RAG & Embeddings</label>
             <div style="display:flex; gap:6px;">
               <select id="ragEnabled">
@@ -508,7 +525,7 @@
               <button class="subtle" type="button" onclick="triggerRagIndex()" title="Index workspace now">Index</button>
             </div>
           </div>
-          <div class="field">
+          <div class="field gguf-only-field">
             <label>Reasoning / Thinking Mode</label>
             <select id="reasoning">
               <option value="true" selected>ON (Reasoning active)</option>
@@ -522,7 +539,7 @@
               <option value="true">ON (0.0.0.0 - Expose on local network)</option>
             </select>
           </div>
-          <div class="field">
+          <div class="field gguf-only-field">
             <label>MTP Speculative Decoding <span id="mtpHeadBadge" class="badge">Auto</span></label>
             <select id="mtpMode" onchange="updateVramAndMtpAdvisory()">
               <option value="auto" selected>Auto (Enable if GGUF has MTP &amp; 1 Slot)</option>
@@ -530,14 +547,14 @@
               <option value="off">OFF (Standard Single-Token)</option>
             </select>
           </div>
-          <div class="field">
+          <div class="field gguf-only-field">
             <label>MTP Draft Max / Confidence</label>
             <div style="display:flex; gap:6px;">
               <input id="specDraftNMax" type="number" min="1" max="64" step="1" value="16" title="--spec-draft-n-max (Default: 16)" style="flex:1;" oninput="updateVramAndMtpAdvisory()">
               <input id="specDraftPMin" type="number" min="0.0" max="1.0" step="0.05" value="0.75" title="--spec-draft-p-min (Default: 0.75)" style="flex:1;" oninput="updateVramAndMtpAdvisory()">
             </div>
           </div>
-          <div class="field">
+          <div class="field gguf-only-field">
             <label>Vision Projector (--mmproj) <span id="mmprojBadge" class="badge">Auto</span></label>
             <select id="mmprojMode" onchange="updateVramAndMtpAdvisory()">
               <option value="auto" selected>Auto (Pair sibling mmproj in folder)</option>
@@ -668,7 +685,7 @@
     </div>
 
     <details open>
-      <summary>Local GGUF Models</summary>
+      <summary>Local Models (GGUF &amp; MLX)</summary>
       <div class="content">
         <div id="modelDir" style="color:var(--text-dim); font-size:11.5px; margin-bottom:12px; font-family:var(--mono-font)"></div>
         <div id="modelList">Scanning storage directory...</div>
@@ -676,9 +693,13 @@
     </details>
 
     <details>
-      <summary>Search & Download from Hugging Face</summary>
+      <summary>Search &amp; Download from Hugging Face</summary>
       <div class="content">
         <div style="display: flex; gap: 8px; margin-bottom: 14px;">
+          <select id="hfFormat" style="width:auto; min-width:105px;">
+            <option value="gguf" selected>GGUF</option>
+            <option value="mlx">MLX</option>
+          </select>
           <input id="search" class="mono" value="Qwen2.5-Coder" placeholder="Search HF repo...">
           <button class="primary" onclick="searchHF()">Search</button>
         </div>
@@ -782,12 +803,22 @@ const post = (path, data) => api(path, {
 function standardAliasFor(be) {
   if (be === 'koboldcpp') return 'koboldcpp';
   if (be === 'ollama') return 'ollama';
+  if (be === 'mlx') return 'mlx';
   return 'llamacpp';
 }
 
 function onBackendChange() {
   const be = $('backendEngine').value;
+  const isMlx = be === 'mlx';
   $('alias').value = standardAliasFor(be);
+  document.querySelectorAll('.gguf-only-field').forEach(el => { el.style.display = isMlx ? 'none' : ''; });
+  document.querySelectorAll('.mlx-only-field').forEach(el => { el.style.display = isMlx ? '' : 'none'; });
+  const repoIn = $('mlxRepoInput');
+  if (repoIn) repoIn.style.display = isMlx ? 'block' : 'none';
+  const lbl = $('selectedModelLabel');
+  if (lbl && lbl.firstChild) {
+    lbl.firstChild.textContent = isMlx ? 'Selected MLX Model ' : 'Selected GGUF Model ';
+  }
   const lanSel = $('lanAccess');
   const lanNote = $('lanNotice');
   if (be === 'ollama') {
@@ -798,14 +829,21 @@ function onBackendChange() {
     lanSel.disabled = false;
     onLanAccessChange();
   }
+  renderModelDropdown();
+  updateVramAndMtpAdvisory();
   toast('Switched backend to ' + be + ' (alias: ' + $('alias').value + ')');
 }
 
 function onLanAccessChange() {
   const lan = $('lanAccess').value === 'true';
+  const be = $('backendEngine').value;
   const lanNote = $('lanNotice');
   if (lanNote) {
-    lanNote.textContent = lan ? '0.0.0.0 (LAN exposed)' : '127.0.0.1 (Local only)';
+    if (be === 'mlx') {
+      lanNote.textContent = lan ? '0.0.0.0 via LiteLLM auth proxy' : '127.0.0.1 (Local only)';
+    } else {
+      lanNote.textContent = lan ? '0.0.0.0 (LAN exposed)' : '127.0.0.1 (Local only)';
+    }
   }
 }
 
@@ -824,10 +862,24 @@ async function refreshStatus() {
     }
 
     if (s.ram && s.ram.total_mb) {
+      window.detectedRamMb = s.ram.total_mb || 0;
       $('ramDot').className = 'status-dot online';
       let used = Math.round((s.ram.total_mb - s.ram.available_mb) / 1024 * 10) / 10;
       let total = Math.round(s.ram.total_mb / 1024 * 10) / 10;
       $('ramText').textContent = `${used} / ${total} GB`;
+    }
+
+    const mlxOpt = $('mlxBackendOpt');
+    if (mlxOpt) {
+      const supported = Boolean(s.apple_silicon);
+      mlxOpt.disabled = !supported;
+      mlxOpt.textContent = supported
+        ? (s.mlx_ready ? 'MLX (mlx-lm · Apple Silicon)' : 'MLX (mlx-lm · Not installed)')
+        : 'MLX (Requires Apple Silicon)';
+      if (!supported && $('backendEngine').value === 'mlx') {
+        $('backendEngine').value = 'llama.cpp';
+        onBackendChange();
+      }
     }
 
     if (s.health) {
@@ -883,41 +935,60 @@ async function refreshHarnesses() {
   } catch(e) {}
 }
 
+function renderModelDropdown() {
+  let sel = $('chosenModel');
+  if (!sel) return;
+  const prev = sel.value;
+  const isMlx = $('backendEngine') && $('backendEngine').value === 'mlx';
+  sel.replaceChildren();
+  const filtered = (localModels || []).filter(m => !m.mmproj && (isMlx ? m.format === 'mlx' : m.format !== 'mlx'));
+  for (const m of filtered) {
+    let o = document.createElement('option');
+    o.value = m.path;
+    let tags = [];
+    if (m.format === 'mlx') tags.push('MLX');
+    if (m.quantization_bits) tags.push(m.quantization_bits + '-bit');
+    if (m.nextn_predict_layers > 0) tags.push('MTP');
+    if (m.sibling_mmproj) tags.push('Vision');
+    if (m.context_length > 0) tags.push(Math.round(m.context_length / 1024) + 'K');
+    o.textContent = tags.length ? `${m.relative} [${tags.join(' · ')}]` : m.relative;
+    sel.append(o);
+  }
+  if (!filtered.length) {
+    let o = document.createElement('option');
+    o.value = '';
+    o.textContent = isMlx ? '(No local MLX dirs — enter HF repo ID below)' : '(No GGUF models found)';
+    sel.append(o);
+  } else if (prev && filtered.some(m => m.path === prev)) {
+    sel.value = prev;
+  }
+  onModelSelectionChange();
+}
+
 async function loadModels() {
   try {
     let d = await api('/models');
     localModels = d.models;
     $('modelDir').textContent = 'Path: ' + d.directory;
-    let sel = $('chosenModel');
-    sel.replaceChildren();
     let list = $('modelList');
     list.replaceChildren();
 
     if (!localModels.length) {
-      list.textContent = 'No GGUF models discovered.';
+      list.textContent = 'No GGUF or MLX models discovered.';
+      renderModelDropdown();
       return;
     }
 
     for (const m of localModels) {
-      if (!m.mmproj) {
-        let o = document.createElement('option');
-        o.value = m.path;
-        let tags = [];
-        if (m.nextn_predict_layers > 0) tags.push('MTP');
-        if (m.sibling_mmproj) tags.push('Vision');
-        if (m.context_length > 0) tags.push(Math.round(m.context_length / 1024) + 'K');
-        o.textContent = tags.length ? `${m.relative} [${tags.join(' · ')}]` : m.relative;
-        sel.append(o);
-      }
-
       let div = document.createElement('div');
       div.className = 'model-item';
       let name = document.createElement('span');
       name.className = 'model-name';
-      name.textContent = m.relative;
+      name.textContent = (m.format === 'mlx' ? '[MLX] ' : '[GGUF] ') + m.relative;
       let size = document.createElement('span');
       size.className = 'model-size';
       let metaLabel = m.size_gb + ' GB';
+      if (m.quantization_bits) metaLabel += ` · ${m.quantization_bits}-bit`;
       if (m.nextn_predict_layers > 0) metaLabel += ' · MTP';
       if (m.sibling_mmproj) metaLabel += ' · Vision';
       size.textContent = metaLabel;
@@ -926,14 +997,22 @@ async function loadModels() {
       btn.textContent = m.mmproj ? 'Projector' : 'Select';
       btn.disabled = m.mmproj;
       btn.onclick = () => {
-        sel.value = m.path;
+        if (m.format === 'mlx' && $('mlxBackendOpt') && !$('mlxBackendOpt').disabled && $('backendEngine').value !== 'mlx') {
+          $('backendEngine').value = 'mlx';
+          onBackendChange();
+        } else if (m.format !== 'mlx' && $('backendEngine').value === 'mlx') {
+          $('backendEngine').value = 'llama.cpp';
+          onBackendChange();
+        }
+        $('chosenModel').value = m.path;
+        if ($('mlxRepoInput')) $('mlxRepoInput').value = '';
         onModelSelectionChange();
         toast('Selected: ' + m.relative);
       };
       div.append(name, size, btn);
       list.append(div);
     }
-    onModelSelectionChange();
+    renderModelDropdown();
   } catch(e) {
     toast('Models: ' + e.message);
   }
@@ -1029,7 +1108,27 @@ function updateVramAndMtpAdvisory() {
   if (!banner || !textEl) return;
 
   const m = getSelectedModelObj();
-  if (!m || $('backendEngine').value !== 'llama.cpp') {
+  const be = $('backendEngine').value;
+  if (be === 'mlx') {
+    const ramBadge = $('mlxRamBadge');
+    const ramGb = window.detectedRamMb ? Math.round((window.detectedRamMb / 1024) * 10) / 10 : 0;
+    if (m && m.format === 'mlx') {
+      const maxTok = parseInt($('mlxMaxTokens') ? $('mlxMaxTokens').value : '4096', 10) || 4096;
+      const kvOverheadGb = Math.round(((m.block_count || 32) * (m.head_count_kv || 8) * 256 * maxTok * 2 / 1e9) * 10) / 10;
+      const estGb = Math.round((m.size_gb + kvOverheadGb + 1.2) * 10) / 10;
+      if (ramBadge) ramBadge.textContent = ramGb > 0 ? `~${estGb} / ${ramGb} GB RAM` : `~${estGb} GB RAM`;
+      if (ramGb > 0 && estGb > ramGb * 0.75) {
+        textEl.innerHTML = `<strong>Apple Unified Memory Pressure (${ramGb} GB):</strong> Estimated MLX footprint is <strong>~${estGb} GB</strong> (Weights: ${m.size_gb}G + KV/Metal overhead: ${(estGb - m.size_gb).toFixed(1)}G). Exceeding ~75% of macOS unified RAM triggers swap thrashing.`;
+        banner.style.display = 'flex';
+        return;
+      }
+    } else if (ramBadge) {
+      ramBadge.textContent = ramGb > 0 ? `${ramGb} GB Unified RAM` : 'Unified RAM';
+    }
+    banner.style.display = 'none';
+    return;
+  }
+  if (!m || be !== 'llama.cpp') {
     banner.style.display = 'none';
     return;
   }
@@ -1240,9 +1339,17 @@ async function triggerRagIndex() {
   }
 }
 
+function getSelectedModelRef() {
+  const be = $('backendEngine').value;
+  if (be === 'mlx' && $('mlxRepoInput') && $('mlxRepoInput').value.trim()) {
+    return $('mlxRepoInput').value.trim();
+  }
+  return $('chosenModel').value;
+}
+
 function getDeployPayload() {
   return {
-    path: $('chosenModel').value,
+    path: getSelectedModelRef(),
     backend: $('backendEngine').value,
     alias: $('alias').value,
     layers: +$('layers').value,
@@ -1269,6 +1376,9 @@ function getDeployPayload() {
     spec_draft_n_max: +($('specDraftNMax') ? $('specDraftNMax').value : 16) || 16,
     spec_draft_p_min: parseFloat($('specDraftPMin') ? $('specDraftPMin').value : '0.75') || 0.75,
     mmproj_mode: $('mmprojMode') ? $('mmprojMode').value : 'auto',
+    mlx_max_tokens: +($('mlxMaxTokens') ? $('mlxMaxTokens').value : 4096) || 4096,
+    mlx_draft_model: $('mlxDraftModel') ? $('mlxDraftModel').value.trim() : '',
+    mlx_trust_remote_code: $('mlxTrustRemoteCode') ? $('mlxTrustRemoteCode').value === 'true' : false,
     custom_flags: $('custom_flags').value,
   };
 }
@@ -1304,7 +1414,7 @@ async function launchHarness(harnessId) {
     let payload = Object.assign(getDeployPayload(), {
       harness: harnessId,
       project_dir: dir,
-      model_path: $('chosenModel').value,
+      model_path: getSelectedModelRef(),
       restore_history: $('restoreHistory').checked,
       session_id: $('historyTarget').value.trim(),
     });
@@ -1370,7 +1480,8 @@ async function browseTo(path) {
 async function searchHF() {
   try {
     let q = $('search').value;
-    let d = await api('/hf/search?q=' + encodeURIComponent(q));
+    let fmt = $('hfFormat') ? $('hfFormat').value : 'gguf';
+    let d = await api('/hf/search?q=' + encodeURIComponent(q) + '&format=' + encodeURIComponent(fmt));
     let root = $('hfResults');
     root.replaceChildren();
     for (let m of d.models) {
@@ -1394,8 +1505,8 @@ async function searchHF() {
 
       let btn = document.createElement('button');
       btn.className = 'subtle';
-      btn.textContent = 'Explore Files';
-      btn.onclick = () => viewFiles(m.id, div);
+      btn.textContent = fmt === 'mlx' ? 'Inspect MLX Repo' : 'Explore Files';
+      btn.onclick = () => viewFiles(m.id, div, fmt);
 
       div.append(head, btn);
       root.append(div);
@@ -1406,9 +1517,9 @@ async function searchHF() {
   }
 }
 
-async function viewFiles(repo, box) {
+async function viewFiles(repo, box, fmt = 'gguf') {
   try {
-    let d = await api('/hf/files?repo=' + encodeURIComponent(repo));
+    let d = await api('/hf/files?repo=' + encodeURIComponent(repo) + '&format=' + encodeURIComponent(fmt));
     let old = box.querySelector('.hf-files');
     if (old) old.remove();
     let content = document.createElement('div');
@@ -1417,6 +1528,35 @@ async function viewFiles(repo, box) {
     content.style.marginTop = '8px';
     content.style.borderTop = '1px solid var(--card-border)';
     content.style.paddingTop = '8px';
+
+    if (fmt === 'mlx') {
+      if (!d.files.length) {
+        content.textContent = 'No MLX safetensors/config files found in repository.';
+      } else {
+        let row = document.createElement('div');
+        row.style.display = 'flex';
+        row.style.justifyContent = 'space-between';
+        row.style.alignItems = 'center';
+        row.style.fontSize = '12px';
+        let label = document.createElement('span');
+        label.textContent = `${d.files.length} files · Total ${d.total_gb || 0} GB`;
+        let btn = document.createElement('button');
+        btn.className = 'primary';
+        btn.textContent = 'Download MLX Repo';
+        btn.onclick = async () => {
+          if (!confirm(`Download full MLX snapshot ${repo} (${d.total_gb || 0} GB)?`)) return;
+          try {
+            await post('/hf/download', { repo, filename: '', format: 'mlx' });
+            toast('MLX snapshot download initiated');
+            pollDownloadsLoop();
+          } catch(e) { toast(e.message); }
+        };
+        row.append(label, btn);
+        content.append(row);
+      }
+      box.append(content);
+      return;
+    }
 
     for (let file of d.files) {
       let row = document.createElement('div');
@@ -1434,7 +1574,7 @@ async function viewFiles(repo, box) {
       btn.onclick = async () => {
         if (!confirm('Download ' + file.filename + '?')) return;
         try {
-          await post('/hf/download', { repo, filename: file.filename });
+          await post('/hf/download', { repo, filename: file.filename, format: 'gguf' });
           toast('Download initiated');
           pollDownloadsLoop();
         } catch(e) { toast(e.message); }
@@ -1538,7 +1678,18 @@ async function init() {
     if (s.last_spec_draft_n_max !== undefined && $('specDraftNMax')) $('specDraftNMax').value = s.last_spec_draft_n_max;
     if (s.last_spec_draft_p_min !== undefined && $('specDraftPMin')) $('specDraftPMin').value = s.last_spec_draft_p_min;
     if (s.last_mmproj_mode && $('mmprojMode')) $('mmprojMode').value = s.last_mmproj_mode;
+    if (s.last_mlx_max_tokens !== undefined && $('mlxMaxTokens')) $('mlxMaxTokens').value = s.last_mlx_max_tokens;
+    if (s.last_mlx_draft_model !== undefined && $('mlxDraftModel')) $('mlxDraftModel').value = s.last_mlx_draft_model;
+    if (s.last_mlx_trust_remote_code !== undefined && $('mlxTrustRemoteCode')) $('mlxTrustRemoteCode').value = s.last_mlx_trust_remote_code ? 'true' : 'false';
     onBackendChange();
+    if (s.last_model_path) {
+      const hasOpt = $('chosenModel') && Array.from($('chosenModel').options).some(o => o.value === s.last_model_path);
+      if (hasOpt) {
+        $('chosenModel').value = s.last_model_path;
+      } else if ($('backendEngine').value === 'mlx' && $('mlxRepoInput')) {
+        $('mlxRepoInput').value = s.last_model_path;
+      }
+    }
     if (s.last_custom_flags !== undefined) {
       $('custom_flags').value = s.last_custom_flags;
       sanitizeCustomFlagsInput();

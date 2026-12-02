@@ -23,7 +23,7 @@ PROXY_CONFIG_FILE = CONFIG_DIR / 'litellm_proxy.yaml'
 PROXY_LOG_FILE = LOG_DIR / 'litellm-proxy.log'
 
 _lock = threading.Lock()
-_proxy: Dict[str, Any] = {'proc': None, 'signature': None, 'port': None}
+_proxy: Dict[str, Any] = {'proc': None, 'signature': None, 'port': None, 'bind_host': '127.0.0.1'}
 
 
 def probe_native(engine_url: str, style: str, alias: str, api_key: str, timeout: float = 60.0) -> bool:
@@ -59,14 +59,15 @@ def probe_native(engine_url: str, style: str, alias: str, api_key: str, timeout:
         return False
 
 
-def _proxy_yaml(engine_url: str, alias: str) -> str:
+def _proxy_yaml(engine_url: str, alias: str, upstream_model: Optional[str] = None) -> str:
     """LiteLLM config exposing the alias plus a `*` catch-all so harness-internal model names still route locally."""
+    target_model = upstream_model or alias
     entries = []
     for name in (alias, '*'):
         entries.append(
             f'  - model_name: {json.dumps(name)}\n'
             f'    litellm_params:\n'
-            f'      model: {json.dumps("openai/" + alias)}\n'
+            f'      model: {json.dumps("openai/" + target_model)}\n'
             f'      api_base: {json.dumps(engine_url.rstrip("/") + "/v1")}\n'
             f'      api_key: os.environ/LLMCODE_ENGINE_KEY\n'
         )
@@ -87,10 +88,19 @@ def _litellm_bin() -> Path:
     return bin_dir / ('litellm.exe' if sys.platform == 'win32' else 'litellm')
 
 
-def ensure_litellm_proxy(engine_url: str, engine_port: int, alias: str, api_key: str) -> str:
-    """Starts (or reuses) a loopback LiteLLM proxy on engine_port+100; restarts it when alias/engine/key change."""
+def ensure_litellm_proxy(
+    engine_url: str,
+    engine_port: int,
+    alias: str,
+    api_key: str,
+    upstream_model: Optional[str] = None,
+    bind_host: str = '127.0.0.1',
+) -> str:
+    """Starts (or reuses) a LiteLLM proxy on engine_port+100; restarts when alias/engine/key/model/host change."""
     port = engine_port + PROXY_PORT_OFFSET
-    signature: Tuple[str, str, str, int] = (engine_url, alias, api_key, port)
+    target_model = upstream_model or alias
+    host = '0.0.0.0' if bind_host == '0.0.0.0' else '127.0.0.1'
+    signature: Tuple[str, str, str, str, int, str] = (engine_url, alias, target_model, api_key, port, host)
     with _lock:
         p = _proxy['proc']
         if p is not None and p.poll() is None and _proxy['signature'] == signature:
@@ -99,7 +109,7 @@ def ensure_litellm_proxy(engine_url: str, engine_port: int, alias: str, api_key:
         exe = _litellm_bin()
         if not exe.is_file():
             raise RuntimeError('LiteLLM proxy not installed in .venv; rerun setup (litellm[proxy]).')
-        PROXY_CONFIG_FILE.write_text(_proxy_yaml(engine_url, alias), encoding='utf-8')
+        PROXY_CONFIG_FILE.write_text(_proxy_yaml(engine_url, alias, upstream_model=target_model), encoding='utf-8')
         PROXY_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         existing_pypath = os.environ.get('PYTHONPATH', '')
         pypath = f'{REPO_ROOT}{os.pathsep}{existing_pypath}' if existing_pypath else str(REPO_ROOT)
@@ -117,12 +127,13 @@ def ensure_litellm_proxy(engine_url: str, engine_port: int, alias: str, api_key:
         }
         with open(PROXY_LOG_FILE, 'a', encoding='utf-8') as log:
             _proxy['proc'] = subprocess.Popen(
-                [str(exe), '--config', str(PROXY_CONFIG_FILE), '--host', '127.0.0.1', '--port', str(port)],
+                [str(exe), '--config', str(PROXY_CONFIG_FILE), '--host', host, '--port', str(port)],
                 stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=(sys.platform != 'win32'),
                 **no_window_kwargs(),
             )
         _proxy['signature'] = signature
         _proxy['port'] = port
+        _proxy['bind_host'] = host
     _wait_ready(port)
     return f'http://127.0.0.1:{port}'
 
@@ -146,7 +157,7 @@ def _stop_locked() -> None:
     if p is not None and p.poll() is None:
         from src.common.process import kill_process_tree
         kill_process_tree(p.pid)
-    _proxy.update(proc=None, signature=None, port=None)
+    _proxy.update(proc=None, signature=None, port=None, bind_host='127.0.0.1')
 
 
 def stop_litellm_proxy() -> None:
@@ -155,15 +166,24 @@ def stop_litellm_proxy() -> None:
         _stop_locked()
 
 
-def proxy_status() -> Dict[str, Optional[int]]:
+def proxy_status() -> Dict[str, Any]:
     p = _proxy['proc']
     running = p is not None and p.poll() is None
-    return {'running': running, 'port': _proxy['port'] if running else None}
+    return {'running': running, 'port': _proxy['port'] if running else None, 'bind_host': _proxy.get('bind_host', '127.0.0.1') if running else None}
 
 
-def resolve_base_url(style: str, engine_port: int, alias: str, api_key: str) -> Tuple[str, str]:
+def resolve_base_url(
+    style: str,
+    engine_port: int,
+    alias: str,
+    api_key: str,
+    upstream_model: Optional[str] = None,
+    bind_host: str = '127.0.0.1',
+) -> Tuple[str, str]:
     """Returns (base_url, mode) where mode is 'native' or 'proxy'."""
     engine_url = f'http://127.0.0.1:{engine_port}'
-    if probe_native(engine_url, style, alias, api_key):
+    if upstream_model is None and probe_native(engine_url, style, alias, api_key):
         return engine_url, 'native'
-    return ensure_litellm_proxy(engine_url, engine_port, alias, api_key), 'proxy'
+    if upstream_model is None and bind_host == '127.0.0.1':
+        return ensure_litellm_proxy(engine_url, engine_port, alias, api_key), 'proxy'
+    return ensure_litellm_proxy(engine_url, engine_port, alias, api_key, upstream_model=upstream_model, bind_host=bind_host), 'proxy'

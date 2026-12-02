@@ -8,6 +8,8 @@ hardware-driven default tuning.
 """
 import json
 import os
+import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -49,6 +51,7 @@ STANDARD_ALIASES = {
     'llama.cpp': 'llamacpp',
     'koboldcpp': 'koboldcpp',
     'ollama': 'ollama',
+    'mlx': 'mlx',
 }
 
 _config_lock = threading.RLock()
@@ -107,8 +110,18 @@ def write_secret(path: Path, content: str) -> None:
 
 
 def get_standard_alias(backend: str) -> str:
-    """Returns the standard API model alias ('llamacpp', 'koboldcpp', or 'ollama') for a backend."""
+    """Returns the standard API model alias ('llamacpp', 'koboldcpp', 'ollama', or 'mlx') for a backend."""
     return STANDARD_ALIASES.get(backend, 'llamacpp')
+
+
+def is_apple_silicon() -> bool:
+    """Returns True when running on Apple Silicon (macOS arm64), required for MLX."""
+    return sys.platform == 'darwin' and platform.machine().lower() in ('arm64', 'aarch64')
+
+
+def get_mlx_venv_dir() -> Path:
+    """Returns the dedicated virtualenv directory for mlx-lm under bin/macos/mlx-venv."""
+    return BIN_DIR / 'macos' / 'mlx-venv'
 
 
 def get_platform_name() -> str:
@@ -270,6 +283,25 @@ def _discover_ollama() -> Path:
     return candidates[0]
 
 
+def _discover_mlx_python() -> Path:
+    """Discovers the Python interpreter inside the dedicated mlx-lm venv (bin/macos/mlx-venv)."""
+    env_bin = os.environ.get('MLX_PYTHON_BIN')
+    if env_bin:
+        p = Path(env_bin).expanduser().resolve()
+        if p.is_file():
+            return p
+
+    venv_dir = get_mlx_venv_dir()
+    candidates = [
+        venv_dir / 'bin' / 'python3',
+        venv_dir / 'bin' / 'python',
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c.resolve()
+    return candidates[0]
+
+
 def parse_version_tuple(version_str: str) -> Tuple[int, int, int]:
     """Extracts (major, minor, patch) integers from a CLI --version output string."""
     import re
@@ -377,6 +409,7 @@ def _default_config() -> Dict[str, Any]:
     llama_bin = _discover_llama_server()
     kobold_bin = _discover_koboldcpp()
     ollama_bin = _discover_ollama()
+    mlx_py = _discover_mlx_python()
     hw = load_hardware()
     rt = hw.get('runtime_defaults', {})
 
@@ -400,6 +433,8 @@ def _default_config() -> Dict[str, Any]:
             'koboldcpp_exists': kobold_bin.is_file(),
             'ollama': str(ollama_bin),
             'ollama_exists': ollama_bin.is_file(),
+            'mlx_python': str(mlx_py),
+            'mlx_exists': mlx_py.is_file(),
         },
         'agents': discover_agents(),
         'selected_agents': None,
@@ -428,6 +463,9 @@ def _default_config() -> Dict[str, Any]:
             'last_main_gpu': 0,
             'last_split_mode': 'layer',
             'last_custom_flags': '',
+            'last_mlx_max_tokens': 4096,
+            'last_mlx_draft_model': '',
+            'last_mlx_trust_remote_code': False,
             'last_project_dir': str(REPO_ROOT),
             'last_edit_format': 'diff',
         },
@@ -507,6 +545,7 @@ def sync_config(apply_hardware_defaults: bool = False) -> Dict[str, Any]:
         llama_bin = _resolve_or_discover(cfg['binaries'].get('llama_cpp', ''), _discover_llama_server)
         kobold_bin = _resolve_or_discover(cfg['binaries'].get('koboldcpp', ''), _discover_koboldcpp)
         ollama_bin = _resolve_or_discover(cfg['binaries'].get('ollama', ''), _discover_ollama)
+        mlx_py = _resolve_or_discover(cfg['binaries'].get('mlx_python', ''), _discover_mlx_python)
 
         cfg['binaries'] = {
             'llama_cpp': str(llama_bin),
@@ -515,6 +554,8 @@ def sync_config(apply_hardware_defaults: bool = False) -> Dict[str, Any]:
             'koboldcpp_exists': kobold_bin.is_file(),
             'ollama': str(ollama_bin),
             'ollama_exists': ollama_bin.is_file(),
+            'mlx_python': str(mlx_py),
+            'mlx_exists': mlx_py.is_file(),
         }
 
         cfg['agents'] = discover_agents()
@@ -539,18 +580,18 @@ def sync_config(apply_hardware_defaults: bool = False) -> Dict[str, Any]:
         if not cur_alias or cur_alias == 'local-qwen':
             cfg['settings']['last_alias'] = get_standard_alias(backend)
 
-        # Heal last_model_path if repo moved or file missing
+        # Heal last_model_path if repo moved or file/dir missing (preserve HF repo IDs like org/repo)
         last_model = cfg['settings'].get('last_model_path', '')
-        if last_model:
+        if last_model and not re.fullmatch(r'[\w.-]+/[\w.-]+', last_model):
             lm_path = Path(last_model)
-            if not lm_path.is_file() and old_root and last_model.startswith(old_root):
+            if not lm_path.exists() and old_root and last_model.startswith(old_root):
                 rel = last_model[len(old_root):].lstrip('/\\')
                 candidate = REPO_ROOT / rel
-                if candidate.is_file():
+                if candidate.exists():
                     cfg['settings']['last_model_path'] = str(candidate.resolve())
                 else:
                     cfg['settings']['last_model_path'] = ''
-            elif not lm_path.is_file():
+            elif not lm_path.exists():
                 cfg['settings']['last_model_path'] = ''
 
         last_proj = cfg['settings'].get('last_project_dir', '')
@@ -603,3 +644,12 @@ def get_ollama_binary() -> Path:
     if stored and Path(stored).is_file():
         return Path(stored).resolve()
     return _discover_ollama()
+
+
+def get_mlx_python() -> Path:
+    """Resolves Python interpreter inside bin/macos/mlx-venv via config database."""
+    cfg = load_config()
+    stored = cfg.get('binaries', {}).get('mlx_python', '')
+    if stored and Path(stored).is_file():
+        return Path(stored).resolve()
+    return _discover_mlx_python()
