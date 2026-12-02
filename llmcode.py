@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -83,7 +84,7 @@ def get_python_exe() -> str:
 def _is_dash_healthy(port: int) -> bool:
     """Checks if llm-dash HTTP endpoint responds on 127.0.0.1:port."""
     try:
-        url = f"http://127.0.0.1:{port}/api/status"
+        url = f"http://127.0.0.1:{port}/api/health"
         req = urllib.request.Request(url, headers={'User-Agent': 'llmCode-CLI/1.0'})
         with urllib.request.urlopen(req, timeout=1.5) as r:
             return r.status == 200
@@ -115,8 +116,7 @@ def cmd_setup(args):
     """Setup Python environment, compile/download backend binaries, install CLI agents, and sync config.json."""
     if getattr(args, 'uninstall', False):
         from src.build.setup_binaries import uninstall_all
-        uninstall_all(non_interactive=getattr(args, 'non_interactive', False))
-        return 0
+        return 0 if uninstall_all(non_interactive=getattr(args, 'non_interactive', False)) else 1
 
     print(f"=== llmCode Setup ({sys.platform}) ===")
     server_dir = REPO_ROOT / 'src' / 'LLMServer'
@@ -331,6 +331,45 @@ def cmd_check_update(args):
     return 0
 
 
+_CLI_FORBIDDEN_FLAGS = {
+    '--host', '-h', '--port', '--api-key', '--api-key-file',
+    '--password', '--log-file', '--slot-save-path',
+}
+
+
+def _parse_safe_custom_flags(raw: str):
+    """Splits custom_flags with shlex and strips security-sensitive flag overrides."""
+    if not raw or not raw.strip():
+        return []
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+    out = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        low = tok.lower()
+        if low in _CLI_FORBIDDEN_FLAGS:
+            i += 2 if (i + 1 < len(tokens) and not tokens[i + 1].startswith('-')) else 1
+            continue
+        if any(low.startswith(f + '=') for f in _CLI_FORBIDDEN_FLAGS):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _is_valid_hf_repo(repo: str) -> bool:
+    """Validates Hugging Face org/repo identifiers while blocking path traversal segments."""
+    raw = (repo or '').strip()
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*', raw):
+        return False
+    org, name = raw.split('/', 1)
+    return '..' not in org and '..' not in name
+
+
 def _download_mlx_snapshot(repo: str, dest_dir: Path) -> int:
     """Downloads an HF MLX safetensors repository snapshot into dest_dir."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -403,8 +442,8 @@ def cmd_download(args):
     )
 
     if is_mlx:
-        repo = args.repo or MLX_MODELS.get(args.model.lower(), args.model if re.fullmatch(r'[\w.-]+/[\w.-]+', args.model or '') else '')
-        if not repo or not re.fullmatch(r'[\w.-]+/[\w.-]+', repo):
+        repo = args.repo or MLX_MODELS.get(args.model.lower(), args.model if _is_valid_hf_repo(args.model or '') else '')
+        if not repo or not _is_valid_hf_repo(repo):
             print(f"Unknown MLX preset '{args.model}'. Choose from: 4b, 7b, 14b, or pass --repo org/repo --format mlx.")
             return 1
         dest_dir = MODEL_DIR / repo.replace('/', '__')
@@ -416,6 +455,9 @@ def cmd_download(args):
     repo, filename = MODELS.get(args.model.lower(), (args.repo, args.filename))
     if not repo or not filename:
         print(f"Unknown preset '{args.model}'. Choose from: 4b, 7b, 14b, or pass --repo and --filename.")
+        return 1
+    if not _is_valid_hf_repo(repo) or '/' in filename or '\\' in filename or '..' in filename:
+        print("Error: Invalid Hugging Face repo ID or filename.")
         return 1
 
     dest = MODEL_DIR / repo.replace('/', '__') / filename
@@ -431,9 +473,11 @@ def cmd_download(args):
         from huggingface_hub import hf_hub_download
         hf_hub_download(repo_id=repo, filename=filename, local_dir=str(dest.parent))
     except Exception:
+        part_path = dest.with_name(dest.name + '.part')
         req = urllib.request.Request(url, headers={'User-Agent': 'llmCode/1.0'})
-        with urllib.request.urlopen(req) as resp, open(dest, 'wb') as f:
+        with urllib.request.urlopen(req, timeout=30) as resp, open(part_path, 'wb') as f:
             shutil.copyfileobj(resp, f)
+        os.replace(part_path, dest)
 
     print(f"Download complete: {dest}")
     return 0
@@ -480,7 +524,7 @@ def _serve_mlx(args):
             if args.model.lower() in d.name.lower():
                 model_ref = str(d)
                 break
-        if not model_ref and re.fullmatch(r'[\w.-]+/[\w.-]+', args.model.strip()):
+        if not model_ref and _is_valid_hf_repo(args.model.strip()):
             model_ref = args.model.strip()
     if not model_ref:
         if not mlx_dirs:
@@ -506,7 +550,7 @@ def _serve_mlx(args):
         cmd.extend(['--draft-model', draft])
     if getattr(args, 'trust_remote_code', False):
         cmd.append('--trust-remote-code')
-    raw_extra = [c for c in args.custom_flags.split() if c.strip()] if args.custom_flags else []
+    raw_extra = _parse_safe_custom_flags(args.custom_flags or '')
     cmd.extend(raw_extra)
 
     try:
@@ -576,7 +620,7 @@ def cmd_serve(args):
     if args.kv_cache != 'f16':
         cmd += ['-ctk', args.kv_cache, '-ctv', args.kv_cache]
 
-    raw_extra = [c for c in args.custom_flags.split() if c.strip()] if args.custom_flags else []
+    raw_extra = _parse_safe_custom_flags(args.custom_flags or '')
     reasoning_mode = getattr(args, 'reasoning', 'on') or 'on'
     if not _has_cli_flag(raw_extra, '--reasoning'):
         cmd += ['--reasoning', reasoning_mode]
@@ -648,12 +692,14 @@ def cmd_dash(args):
         '--port', str(port),
     ]
 
+    dash_env = {**os.environ, 'LLMCODE_DASH_HOST': host}
     if args.daemon:
         DAEMON_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         popen_kwargs = {
             'stdin': subprocess.DEVNULL,
             'stderr': subprocess.STDOUT,
             'cwd': str(REPO_ROOT),
+            'env': dash_env,
         }
         if os.name == 'nt':
             # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP prevents daemon and child console popups on Windows
@@ -682,7 +728,7 @@ def cmd_dash(args):
             _open_browser(url)
         print(f"Starting dashboard at {url} ...")
         try:
-            subprocess.run(cmd)
+            subprocess.run(cmd, env=dash_env)
         except KeyboardInterrupt:
             print("\nDashboard stopped.")
         return 0
@@ -727,11 +773,15 @@ def cmd_harness(args):
         write_codex_default_config,
         write_codex_profile,
         write_codex_shim,
+        write_opencode_config,
     )
     from src.common.endpoint import resolve_base_url
-    from src.LLMServer.app import write_opencode_config
 
     api_key = API_KEY_FILE.read_text(encoding='utf-8').strip() if API_KEY_FILE.is_file() else ''
+
+    if session_id and not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', session_id):
+        print("Error: --session may only contain letters, digits, '-' and '_'.")
+        return 1
 
     if harness_id == 'opencode':
         write_opencode_config(target_dir, alias, port, context_limit=context)

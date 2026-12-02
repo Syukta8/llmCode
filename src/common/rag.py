@@ -9,6 +9,8 @@ import json
 import math
 import os
 import re
+import tempfile
+import threading
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +20,7 @@ from src.common.paths import CONFIG_DIR
 
 RAG_INDEX_FILE = CONFIG_DIR / 'rag_index.json'
 RAG_CONTEXT_FILE = CONFIG_DIR / 'rag_context.md'
+_rag_lock = threading.RLock()
 
 INDEXABLE_EXTENSIONS = {
     '.py', '.js', '.ts', '.tsx', '.jsx', '.go', '.rs', '.c', '.cpp', '.cc',
@@ -29,8 +32,39 @@ INDEXABLE_EXTENSIONS = {
 IGNORED_DIRS = {
     '.git', '.hg', '.svn', '__pycache__', '.venv', 'venv', 'env',
     'node_modules', 'dist', 'build', 'build-cuda', 'build-metal',
-    'models', 'logs', 'ollama_dist', '.idea', '.vscode', '.next', 'target',
+    'models', 'logs', 'config', 'ollama_dist', '.idea', '.vscode', '.next', 'target',
+    '.ssh', '.aws', '.gnupg', '.kube',
 }
+
+_SENSITIVE_NAME_RE = re.compile(
+    r'(^(\.env(\..+)?|api_key|agent\.env|id_rsa.*|id_ed25519.*|.*credentials.*|.*secrets?.*|.*\.pem|.*\.key|.*\.p12|.*\.pfx)$)',
+    re.IGNORECASE,
+)
+
+
+def _is_sensitive_file(fpath: Path) -> bool:
+    """Returns True for files likely to contain credentials or private keys."""
+    name = fpath.name
+    if name.startswith('.'):
+        return True
+    return bool(_SENSITIVE_NAME_RE.match(name))
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    """Writes text atomically via a unique temp file in the target directory."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_str = tempfile.mkstemp(prefix=f'.{target.name}.', suffix='.tmp', dir=str(target.parent))
+    tmp_path = Path(tmp_str)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(content)
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
 
 _TOKEN_RE = re.compile(r'[a-zA-Z_][a-zA-Z0-9_]{1,40}')
 
@@ -61,7 +95,7 @@ def index_workspace(project_dir: Path, chunk_lines: int = 70, overlap_lines: int
             if len(file_list) >= max_files:
                 break
             fpath = Path(root) / fname
-            if fpath.suffix.lower() not in INDEXABLE_EXTENSIONS:
+            if _is_sensitive_file(fpath) or fpath.suffix.lower() not in INDEXABLE_EXTENSIONS:
                 continue
             try:
                 st = fpath.stat()
@@ -109,11 +143,10 @@ def index_workspace(project_dir: Path, chunk_lines: int = 70, overlap_lines: int
         'chunks': chunks,
     }
 
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    RAG_INDEX_FILE.write_text(json.dumps(index_data, indent=2) + '\n', encoding='utf-8')
-
-    # Generate default workspace RAG context markdown
-    generate_rag_context_file(project_dir=project_dir, query='', top_k=6, index_data=index_data)
+    with _rag_lock:
+        _atomic_write_text(RAG_INDEX_FILE, json.dumps(index_data, indent=2) + '\n')
+        # Generate default workspace RAG context markdown
+        generate_rag_context_file(project_dir=project_dir, query='', top_k=6, index_data=index_data)
 
     return {
         'ok': True,
@@ -246,6 +279,6 @@ def generate_rag_context_file(project_dir: Path, query: str = '', top_k: int = 6
         lines.append(ch['text'])
         lines.append("```")
 
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    RAG_CONTEXT_FILE.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    with _rag_lock:
+        _atomic_write_text(RAG_CONTEXT_FILE, '\n'.join(lines) + '\n')
     return RAG_CONTEXT_FILE

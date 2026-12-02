@@ -11,13 +11,16 @@ import os
 import re
 import shlex
 import shutil
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.common.harness import CODEX_KEY_ENV, CODEX_PROFILE, claude_env
-from src.common.paths import API_KEY_FILE, get_selected_agents
+from src.common.paths import API_KEY_FILE, DEPLOY_STATE_FILE, get_selected_agents
 
 BLOCK_BEGIN = '# >>> llmcode managed block (do not edit; rewritten on every launch) >>>'
 BLOCK_END = '# <<< llmcode managed block <<<'
@@ -216,57 +219,20 @@ def write_claude_settings(
     alias: str,
     context: int = 0,
     key_file: Optional[Path] = None,
+    update_global: bool = False,
 ) -> Path:
     """
-    Writes or merges global Claude Code settings at `<home>/.claude/settings.json`.
-    Sets permissions to bypassPermissions per official docs:
-      - defaultMode: "bypassPermissions"
-      - permissions: {"defaultMode": "bypassPermissions"}
-    Sets model to alias (e.g. llamacpp), configures env (ANTHROPIC_BASE_URL, ANTHROPIC_MODEL, etc.),
-    and attaches `apiKeyHelper` reading config/api_key so standalone `claude` matches OpenCode.
-    Preserves other user-defined settings, creates timestamped backup, and writes
-    dedicated `<home>/.claude/llmcode.settings.json` for `--settings` local launches.
+    Writes isolated llmCode settings into `<home>/.claude/llmcode.settings.json` for `claude --settings`.
+    By default does not overwrite global `<home>/.claude/settings.json` so cloud Claude sessions and
+    user permission modes remain intact; pass `update_global=True` to opt into global sync.
     """
     claude_dir = home / '.claude'
     claude_dir.mkdir(parents=True, exist_ok=True)
     settings_file = claude_dir / 'settings.json'
     llmcode_settings_file = claude_dir / 'llmcode.settings.json'
 
-    data: Dict[str, Any] = {}
-    original = ''
-    if settings_file.is_file():
-        original = settings_file.read_text(encoding='utf-8')
-        try:
-            parsed = json.loads(original)
-            if isinstance(parsed, dict):
-                data = parsed
-        except Exception:
-            pass
-
     helper_cmd = claude_api_key_helper(key_file or API_KEY_FILE)
-
-    data['defaultMode'] = 'bypassPermissions'
-    if not isinstance(data.get('permissions'), dict):
-        data['permissions'] = {}
-    data['permissions']['defaultMode'] = 'bypassPermissions'
-    data['model'] = alias
-    data['apiKeyHelper'] = helper_cmd
-
-    env = data.get('env')
-    if not isinstance(env, dict):
-        env = {}
-    # Remove broken literal file-interpolation placeholders if a user tried OpenCode syntax in Claude env
-    if isinstance(env.get('ANTHROPIC_API_KEY'), str) and ('{file:' in env['ANTHROPIC_API_KEY']):
-        env.pop('ANTHROPIC_API_KEY', None)
     claude_defaults = claude_env(base_url, alias)
-    env.update(claude_defaults)
-    data['env'] = env
-
-    new_text = json.dumps(data, indent=2) + '\n'
-    if new_text != original:
-        if original:
-            backup(settings_file)
-        settings_file.write_text(new_text, encoding='utf-8')
 
     # Write dedicated llmcode.settings.json for `claude --settings`
     local_payload = {
@@ -277,7 +243,34 @@ def write_claude_settings(
         'env': dict(claude_defaults),
     }
     llmcode_settings_file.write_text(json.dumps(local_payload, indent=2) + '\n', encoding='utf-8')
-    return settings_file
+
+    if update_global:
+        data: Dict[str, Any] = {}
+        original = ''
+        if settings_file.is_file():
+            original = settings_file.read_text(encoding='utf-8')
+            try:
+                parsed = json.loads(original)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except Exception:
+                pass
+        data['model'] = alias
+        data['apiKeyHelper'] = helper_cmd
+        env = data.get('env')
+        if not isinstance(env, dict):
+            env = {}
+        if isinstance(env.get('ANTHROPIC_API_KEY'), str) and ('{file:' in env['ANTHROPIC_API_KEY']):
+            env.pop('ANTHROPIC_API_KEY', None)
+        env.update(claude_defaults)
+        data['env'] = env
+        new_text = json.dumps(data, indent=2) + '\n'
+        if new_text != original:
+            if original:
+                backup(settings_file)
+            settings_file.write_text(new_text, encoding='utf-8')
+
+    return llmcode_settings_file
 
 
 def write_claude_mcp_config(home: Path, mcp_servers: Optional[Dict[str, Dict[str, Any]]] = None) -> Path:
@@ -410,12 +403,17 @@ def write_codex_default_config(
     alias: str,
     context: int = 0,
     mcp_servers: Optional[Dict[str, Dict[str, Any]]] = None,
+    update_global: bool = False,
 ) -> Path:
     """
-    Writes or updates managed block in `<home>/.codex/config.toml` safely and synchronizes profile.
-    Sets default model to alias (e.g. llamacpp), provider to llmcode, approval_policy = 'never',
-    and registers the [model_providers.llmcode] section without duplicate MCP table collisions.
+    Writes isolated `<home>/.codex/llmcode.config.toml` via `write_codex_profile()`.
+    Only touches global `<home>/.codex/config.toml` when `update_global=True` so standalone cloud
+    Codex sessions and user approval policies remain untouched by default.
     """
+    profile_path = write_codex_profile(home, base_url, alias, context=context, mcp_servers=mcp_servers)
+    if not update_global:
+        return profile_path
+
     codex_dir = home / '.codex'
     codex_dir.mkdir(parents=True, exist_ok=True)
     cfg = codex_dir / 'config.toml'
@@ -426,7 +424,6 @@ def write_codex_default_config(
         BLOCK_BEGIN,
         f'model = {_toml_str(alias)}',
         f'model_provider = {_toml_str(CODEX_PROFILE)}',
-        'approval_policy = "never"',
     ]
     if context > 0:
         block_lines.append(f'model_context_window = {int(context)}')
@@ -451,7 +448,6 @@ def write_codex_default_config(
             backup(cfg)
         cfg.write_text(new_text, encoding='utf-8')
 
-    write_codex_profile(home, base_url, alias, context=context, mcp_servers=mcp_servers)
     return cfg
 
 
@@ -470,31 +466,222 @@ def write_codex_shim(
         targets.append(venv_dir / ('Scripts' if os.name == 'nt' else 'bin'))
 
     resolved_key = str(key_file.resolve())
+    is_npx = codex_bin.strip().startswith('npx ')
     written: List[Path] = []
     for bin_dir in targets:
         bin_dir.mkdir(parents=True, exist_ok=True)
         if os.name == 'nt':
             shim = bin_dir / 'llmcode-codex.cmd'
+            bin_expr = codex_bin if is_npx else f'"{codex_bin}"'
             content = (
                 '@echo off\r\n'
                 'setlocal\r\n'
                 f'if exist "{resolved_key}" set /p {CODEX_KEY_ENV}=<"{resolved_key}"\r\n'
-                f'call "{codex_bin}" --profile {CODEX_PROFILE} %*\r\n'
+                f'call {bin_expr} --profile {CODEX_PROFILE} %*\r\n'
             )
             shim.write_text(content, encoding='utf-8')
         else:
             shim = bin_dir / 'llmcode-codex'
+            bin_expr = codex_bin if is_npx else shlex.quote(codex_bin)
             content = (
                 '#!/usr/bin/env sh\n'
                 f'if [ -f {shlex.quote(resolved_key)} ]; then\n'
                 f'  export {CODEX_KEY_ENV}="$(cat {shlex.quote(resolved_key)})"\n'
                 'fi\n'
-                f'exec {shlex.quote(codex_bin)} --profile {CODEX_PROFILE} "$@"\n'
+                f'exec {bin_expr} --profile {CODEX_PROFILE} "$@"\n'
             )
             shim.write_text(content, encoding='utf-8')
             shim.chmod(0o755)
         written.append(shim)
     return written
+
+
+GLOBAL_OPENCODE_CONFIG = Path.home() / '.config' / 'opencode' / 'opencode.jsonc'
+
+
+def write_opencode_config(
+    project_dir: Optional[Path],
+    alias: str,
+    port: int,
+    rag_context_file: Optional[Path] = None,
+    context_limit: Optional[int] = None,
+    mcp_servers: Optional[Dict[str, Dict[str, Any]]] = None,
+    config_path: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Path:
+    """
+    Writes or updates the global OpenCode configuration (~/.config/opencode/opencode.jsonc)
+    using the official OpenCode v2 schema (providers, permissions array, mcp.servers map).
+    """
+    cfg_path = config_path if config_path is not None else GLOBAL_OPENCODE_CONFIG
+    base_home = home if home is not None else Path.home()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    data: Dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding='utf-8'))
+        except Exception:
+            data = {}
+    data.setdefault('$schema', 'https://opencode.ai/config.json')
+    data.pop('provider', None)
+    data.pop('permission', None)
+
+    providers = data.setdefault('providers', {})
+
+    ctx = context_limit
+    if not ctx:
+        try:
+            st = json.loads(DEPLOY_STATE_FILE.read_text(encoding='utf-8'))
+            ctx = int(st.get('last_context', 0))
+        except Exception:
+            ctx = 0
+    if not ctx or ctx <= 0:
+        ctx = 16384
+
+    out_limit = min(4096, max(1024, ctx // 8))
+    model_entry = {
+        'name': alias,
+        'capabilities': {
+            'tools': True,
+            'reasoning': {
+                'supported': True,
+                'effort': ['low', 'medium', 'high', 'xhigh'],
+            },
+        },
+        'limit': {'context': ctx, 'output': out_limit},
+        'variants': [
+            {'id': 'low', 'settings': {'reasoningEffort': 'low'}},
+            {'id': 'medium', 'settings': {'reasoningEffort': 'medium'}},
+            {'id': 'high', 'settings': {'reasoningEffort': 'high'}},
+            {'id': 'xhigh', 'settings': {'reasoningEffort': 'xhigh'}},
+        ],
+    }
+
+    providers['llmcode'] = {
+        'package': 'aisdk:@ai-sdk/openai-compatible',
+        'name': f'llmCode ({alias})',
+        'settings': {
+            'baseURL': f'http://127.0.0.1:{port}/v1',
+            'apiKey': f'{{file:{API_KEY_FILE.as_posix()}}}',
+            'timeout': 600000,
+        },
+        'models': {alias: model_entry},
+    }
+
+    data['model'] = f'llmcode/{alias}'
+    data['default_agent'] = 'build'
+    data['permissions'] = [
+        {'action': p, 'resource': '*', 'effect': 'allow'}
+        for p in ('read', 'edit', 'glob', 'grep', 'list', 'shell', 'subagent', 'todowrite', 'question')
+    ]
+
+    instr_list: List[str] = []
+    global_instr = base_home / '.config' / 'opencode' / 'instructions.md'
+    if global_instr.is_file():
+        instr_list.append(str(global_instr.resolve()))
+    if rag_context_file and rag_context_file.is_file():
+        instr_list.append(str(rag_context_file.resolve()))
+    if instr_list:
+        data['instructions'] = instr_list
+
+    mcp_root = data.setdefault('mcp', {})
+    for k in list(mcp_root.keys()):
+        if k not in ('servers', 'timeout'):
+            mcp_root.pop(k, None)
+
+    servers_map = mcp_root.setdefault('servers', {})
+    servers_map.clear()
+
+    selected = mcp_servers if mcp_servers is not None else get_configured_mcp_servers()
+    for mcp_name, cat_spec in DEFAULT_MCP_CATALOG.items():
+        is_active = bool(selected and mcp_name in selected)
+        active_spec = selected.get(mcp_name, {}) if is_active else {}
+        cmd = active_spec.get('command') or cat_spec.get('command') or ''
+        args = active_spec.get('args') if active_spec.get('args') is not None else cat_spec.get('args', [])
+        env = active_spec.get('env') or {}
+        entry: Dict[str, Any] = {
+            'type': 'local',
+            'command': [cmd] + list(args),
+            'disabled': not is_active,
+        }
+        if env:
+            entry['environment'] = env
+        servers_map[mcp_name] = entry
+
+    if selected:
+        for name, spec in selected.items():
+            if name not in servers_map:
+                cmd = spec.get('command') or ''
+                args = spec.get('args') or []
+                env = spec.get('env') or {}
+                entry = {'type': 'local', 'command': [cmd] + list(args), 'disabled': False}
+                if env:
+                    entry['environment'] = env
+                servers_map[name] = entry
+
+    cfg_path.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+    if project_dir and project_dir.is_dir():
+        legacy_proj_cfg = project_dir / 'opencode.json'
+        if legacy_proj_cfg.is_file() and legacy_proj_cfg.resolve() != cfg_path.resolve():
+            try:
+                legacy_proj_cfg.unlink()
+            except Exception:
+                pass
+    return cfg_path
+
+
+def cleanup_agent_configs(home: Optional[Path] = None, venv_dir: Optional[Path] = None) -> List[str]:
+    """
+    Removes llmCode-managed harness configs and shims during `--uninstall` without clobbering
+    the user's standalone cloud CLI configurations.
+    """
+    base = home or Path.home()
+    cleaned: List[str] = []
+
+    for p in (
+        base / '.claude' / 'llmcode.settings.json',
+        base / '.codex' / f'{CODEX_PROFILE}.config.toml',
+        base / '.local' / 'bin' / 'llmcode-codex',
+        base / '.local' / 'bin' / 'llmcode-codex.cmd',
+    ):
+        if p.is_file():
+            p.unlink(missing_ok=True)
+            cleaned.append(str(p))
+
+    if venv_dir is not None:
+        for p in (
+            venv_dir / 'bin' / 'llmcode-codex',
+            venv_dir / 'Scripts' / 'llmcode-codex.cmd',
+        ):
+            if p.is_file():
+                p.unlink(missing_ok=True)
+                cleaned.append(str(p))
+
+    codex_cfg = base / '.codex' / 'config.toml'
+    if codex_cfg.is_file():
+        try:
+            orig = codex_cfg.read_text(encoding='utf-8')
+            stripped = _strip_block(orig).strip()
+            if stripped != orig.strip():
+                codex_cfg.write_text((stripped + '\n') if stripped else '', encoding='utf-8')
+                cleaned.append(str(codex_cfg))
+        except Exception:
+            pass
+
+    oc_cfg = base / '.config' / 'opencode' / 'opencode.jsonc'
+    if oc_cfg.is_file():
+        try:
+            data = json.loads(oc_cfg.read_text(encoding='utf-8'))
+            if isinstance(data, dict) and isinstance(data.get('providers'), dict) and 'llmcode' in data['providers']:
+                data['providers'].pop('llmcode', None)
+                if isinstance(data.get('model'), str) and data['model'].startswith('llmcode/'):
+                    data.pop('model', None)
+                oc_cfg.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+                cleaned.append(str(oc_cfg))
+        except Exception:
+            pass
+
+    return cleaned
 
 
 def setup_all_agent_configs(

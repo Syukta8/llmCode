@@ -31,5 +31,5 @@ If you discover a security vulnerability in `llmCode`, please report it responsi
 
 ## Deployment Security Best Practices
 
-- **Host Binding**: By default, `llmCode` dashboard and engine backends bind strictly to `127.0.0.1` (localhost). Do not bind to `0.0.0.0` or expose port `7860` / `8080` to public networks without a secure reverse proxy and authentication layer.
-- **API Keys**: Dynamic session keys are auto-generated and stored with restricted permissions in `config/api_key` and `config/agent.env`. Ensure your `config/` directory remains ignored and private.
+- **Host Binding**: By default, `llmCode` dashboard and engine backends bind strictly to `127.0.0.1` (localhost) with Host-header and same-origin CSRF checks on `/api/*`. When binding the dashboard to a non-loopback `--host` (e.g. `0.0.0.0`), all `/api/*` endpoints (except `/api/health`) require the `X-LLMCode-Token` / `Bearer` session token (`LLMCODE_DASH_TOKEN`). Do not expose port `7860` / `8080` / `8180` to public networks without a TLS reverse proxy.
+- **API Keys & Proxy Environment**: Dynamic session keys are auto-generated and stored with restricted permissions (`0o600` / user-only ACL) in `config/api_key` and `config/agent.env`. When the local LiteLLM translation proxy is active, it receives the session key via child-process environment variables (`LLMCODE_ENGINE_KEY` / `LITELLM_MASTER_KEY`). Ensure your `config/` directory remains ignored and private.

@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -68,12 +69,9 @@ def write_secret(path: Path, content: str) -> None:
     """Writes sensitive credentials atomically with restricted user-only permissions (0o600 or Windows ACL)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(f'.tmp.{os.getpid()}')
+    fd, tmp_str = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
+    tmp_path = Path(tmp_str)
     try:
-        # On POSIX, set umask or create with 0o600
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        mode = 0o600
-        fd = os.open(str(tmp_path), flags, mode)
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             f.write(content)
 
@@ -177,15 +175,30 @@ def load_hardware() -> Dict[str, Any]:
         return {}
 
 
+def _atomic_write_json(target: Path, data: Dict[str, Any]) -> None:
+    """Writes JSON atomically using a unique temp file in the target directory."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_str = tempfile.mkstemp(prefix=f'.{target.name}.', suffix='.tmp', dir=str(target.parent))
+    tmp_path = Path(tmp_str)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(json.dumps(data, indent=2) + '\n')
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
+
+
 def save_hardware(data: Dict[str, Any]) -> Dict[str, Any]:
     """Atomically writes hardware & package scan results to config/hardware.json."""
     with _config_lock:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         data['updated_at'] = datetime.now().isoformat(timespec='seconds')
         data['platform'] = get_platform_name()
-        tmp_file = HARDWARE_FILE.with_suffix('.json.tmp')
-        tmp_file.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
-        tmp_file.replace(HARDWARE_FILE)
+        _atomic_write_json(HARDWARE_FILE, data)
         return data
 
 
@@ -501,9 +514,7 @@ def save_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         cfg['updated_at'] = datetime.now().isoformat(timespec='seconds')
         cfg['platform'] = get_platform_name()
-        tmp_file = CONFIG_FILE.with_suffix('.json.tmp')
-        tmp_file.write_text(json.dumps(cfg, indent=2) + '\n', encoding='utf-8')
-        tmp_file.replace(CONFIG_FILE)
+        _atomic_write_json(CONFIG_FILE, cfg)
         return cfg
 
 

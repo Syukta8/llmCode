@@ -92,15 +92,16 @@ def ensure_litellm_proxy(
     engine_url: str,
     engine_port: int,
     alias: str,
-    api_key: str,
+    api_key: Optional[str],
     upstream_model: Optional[str] = None,
     bind_host: str = '127.0.0.1',
 ) -> str:
     """Starts (or reuses) a LiteLLM proxy on engine_port+100; restarts when alias/engine/key/model/host change."""
     port = engine_port + PROXY_PORT_OFFSET
+    key_str = api_key or ''
     target_model = upstream_model or alias
     host = '0.0.0.0' if bind_host == '0.0.0.0' else '127.0.0.1'
-    signature: Tuple[str, str, str, str, int, str] = (engine_url, alias, target_model, api_key, port, host)
+    signature: Tuple[str, str, str, str, int, str] = (engine_url, alias, target_model, key_str, port, host)
     with _lock:
         p = _proxy['proc']
         if p is not None and p.poll() is None and _proxy['signature'] == signature:
@@ -118,30 +119,31 @@ def ensure_litellm_proxy(
             'PYTHONPATH': pypath,
             'PYTHONUTF8': '1',
             'PYTHONIOENCODING': 'utf-8',
-            'LLMCODE_ENGINE_KEY': api_key,
-            'LITELLM_MASTER_KEY': api_key,
+            'LLMCODE_ENGINE_KEY': key_str,
+            'LITELLM_MASTER_KEY': key_str,
             'LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY': 'true',
             # LiteLLM >=1.10x routes openai/ Anthropic traffic via /v1/responses, which skips the
             # system-message merge that Qwen-style templates need; force chat/completions.
             'LITELLM_USE_CHAT_COMPLETIONS_URL_FOR_ANTHROPIC_MESSAGES': 'true',
         }
         with open(PROXY_LOG_FILE, 'a', encoding='utf-8') as log:
-            _proxy['proc'] = subprocess.Popen(
+            proc_ref = subprocess.Popen(
                 [str(exe), '--config', str(PROXY_CONFIG_FILE), '--host', host, '--port', str(port)],
                 stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=(sys.platform != 'win32'),
                 **no_window_kwargs(),
             )
+        _proxy['proc'] = proc_ref
         _proxy['signature'] = signature
         _proxy['port'] = port
         _proxy['bind_host'] = host
-    _wait_ready(port)
+    _wait_ready(port, proc_ref)
     return f'http://127.0.0.1:{port}'
 
 
-def _wait_ready(port: int, timeout: float = 60.0) -> None:
+def _wait_ready(port: int, proc_ref: Optional[subprocess.Popen] = None, timeout: float = 60.0) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        p = _proxy['proc']
+        p = proc_ref if proc_ref is not None else _proxy['proc']
         if p is None or p.poll() is not None:
             raise RuntimeError(f'LiteLLM proxy exited early; see {PROXY_LOG_FILE}')
         try:

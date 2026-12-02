@@ -2,8 +2,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Unified local LLM server and coding station supporting **Windows**, **Linux**, and **macOS**.
-Scans your hardware & packages into `config/hardware.json`, auto-tunes `llama.cpp`, `KoboldCpp`, and `Ollama` compilation & settings, installs **OpenCode**, **Claude Code**, and **Codex** inside the `llm-dash` virtual environment, and configures **VS Code Continue** with standard aliases (`llamacpp`, `koboldcpp`, `ollama`).
+Unified local LLM server and coding station supporting **Windows**, **Linux**, and **macOS** (Python 3.10–3.13).
+Scans your hardware & packages into `config/hardware.json`, auto-tunes `llama.cpp`, `KoboldCpp`, `Ollama`, and Apple Silicon `MLX` (`mlx-lm`), installs **OpenCode**, **Claude Code**, and **Codex** inside the `llm-dash` virtual environment, and configures **VS Code Continue** with standard aliases (`llamacpp`, `koboldcpp`, `ollama`, `mlx`).
 
 <p align="center">
   <img src="assets/demo.gif" alt="llmCode Demo" width="100%" />
@@ -55,7 +55,7 @@ setup.bat --uninstall
 ## 3. macOS Setup & Usage
 
 ```bash
-# 1. Scan hardware (Apple Metal), compile/download backends, install OpenCode, Claude Code & Codex in .venv, configure Continue
+# 1. Scan hardware (Apple Metal / MLX), install backends, install OpenCode, Claude Code & Codex in .venv, configure Continue
 # (Automatically performs incremental updates after git pull; use --full to force complete setup)
 ./setup.sh
 
@@ -84,7 +84,7 @@ Running `setup.sh` or `setup.bat` after `git pull` checks `config/deploy_state.j
 
 ## Security
 
-By default, all services and backends bind strictly to `127.0.0.1` (localhost) with auto-generated session keys stored in `config/api_key` and `config/agent.env`. If exposing across a local network with `--host 0.0.0.0` or `--lan`, ensure you place services behind a firewall or authenticated reverse proxy.
+By default, all services and backends bind strictly to `127.0.0.1` (localhost) with auto-generated session keys stored in `config/api_key` and `config/agent.env`. If exposing the dashboard across a local network with `--host 0.0.0.0`, set `LLMCODE_DASH_TOKEN` (or use the auto-generated session token) and place services behind a firewall or authenticated TLS reverse proxy.
 
 For vulnerability disclosure, please review [SECURITY.md](SECURITY.md).
 

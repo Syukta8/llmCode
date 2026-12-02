@@ -76,8 +76,16 @@ def _env_prefix(env: Dict[str, str], key_var: Optional[str], key_file: Path) -> 
     return '; '.join(parts) + ('; ' if parts else '')
 
 
+_SHELL_META_CHARS = set(' &()$|;\'"<>^`')
+
+
 def _quote_bin(bin_path: str) -> str:
-    return f'"{bin_path}"' if ' ' in bin_path else bin_path
+    """Quotes an executable path safely without mangling multi-token `npx ...` invocations."""
+    if bin_path.startswith('npx '):
+        return bin_path
+    if os.name == 'nt':
+        return f'"{bin_path}"' if any(c in _SHELL_META_CHARS for c in bin_path) else bin_path
+    return shlex.quote(bin_path) if any(c in _SHELL_META_CHARS for c in bin_path) else bin_path
 
 
 def build_launch_command(
@@ -99,7 +107,7 @@ def build_launch_command(
         env = claude_env(base_url, alias)
         cmd = exe
         if settings_file and settings_file.is_file():
-            quoted_settings = f'"{settings_file.resolve()}"' if ' ' in str(settings_file.resolve()) else str(settings_file.resolve())
+            quoted_settings = _quote_bin(str(settings_file.resolve()))
             cmd += f' --settings {quoted_settings}'
         if session_id:
             cmd += f' --resume {session_id}'

@@ -8,7 +8,18 @@ while local models like Qwen3.8 only support `xhigh`, `medium`, and `low` in the
 from typing import Any, Dict
 
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_from_thinking_budget
+
+try:
+    from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_from_thinking_budget
+except ImportError:
+    def reasoning_effort_from_thinking_budget(budget_tokens: Any) -> str:
+        """Pure-Python fallback when LiteLLM's internal helper is absent or relocated."""
+        val = int(budget_tokens or 0)
+        if val >= 8192:
+            return 'high'
+        if val >= 2048:
+            return 'medium'
+        return 'low'
 
 _HIGH_EFFORTS = frozenset({'high', 'max'})
 

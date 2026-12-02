@@ -1,5 +1,6 @@
 import concurrent.futures
-import json, os, re, secrets, struct, subprocess, threading, time, urllib.request, urllib.parse, urllib.error, shutil, signal, uuid
+from contextlib import asynccontextmanager
+import json, os, re, secrets, shlex, struct, subprocess, threading, time, urllib.request, urllib.parse, urllib.error, shutil, signal, uuid
 from pathlib import Path
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -54,6 +55,8 @@ from src.common.harness import (
     CODEX_PROFILE,
 )
 from src.common.harness_config import (
+    GLOBAL_OPENCODE_CONFIG,
+    write_opencode_config as _write_opencode_config,
     write_codex_profile,
     write_codex_default_config,
     write_codex_shim,
@@ -65,13 +68,15 @@ from src.common.harness_config import (
 )
 from src.common.endpoint import PROXY_PORT_OFFSET, ensure_litellm_proxy, resolve_base_url, stop_litellm_proxy, proxy_status
 
-# Auto-verify and sync paths in config/config.json on server startup
-_initial_cfg = sync_config()
-
 HOME = Path.home()
 ROOT = Path(__file__).resolve().parent
+_initial_cfg = load_config()
 PORT = int(os.environ.get('LLAMA_PORT', str(_initial_cfg.get('settings', {}).get('server_port', 8080))))
+DASH_TOKEN = os.environ.get('LLMCODE_DASH_TOKEN') or secrets.token_urlsafe(24)
 lock = threading.RLock()
+downloads_lock = threading.RLock()
+_poller_stop = threading.Event()
+_poller_started = False
 proc = None
 log_handle = None
 harness_procs: Dict[str, List[Dict[str, Any]]] = {
@@ -156,6 +161,40 @@ def strip_incompatible_parallel_flags(custom_args: List[str], parallel_slots: in
     return cleaned, stripped
 
 
+_FORBIDDEN_CUSTOM_FLAGS = {
+    '--host', '-h', '--port', '--api-key', '--api-key-file',
+    '--password', '--log-file', '--slot-save-path',
+    '--ssl-key-file', '--ssl-cert-file',
+}
+
+
+def parse_and_sanitize_custom_flags(raw_flags: str) -> List[str]:
+    """Splits custom_flags with shlex and strips security-sensitive flag overrides."""
+    if not raw_flags or not raw_flags.strip():
+        return []
+    try:
+        tokens = shlex.split(raw_flags)
+    except ValueError:
+        tokens = raw_flags.split()
+    out: List[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        low = tok.lower()
+        if low in _FORBIDDEN_CUSTOM_FLAGS:
+            if i + 1 < len(tokens) and not tokens[i + 1].startswith('-'):
+                i += 2
+            else:
+                i += 1
+            continue
+        if any(low.startswith(f + '=') for f in _FORBIDDEN_CUSTOM_FLAGS):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def sanitize_managed_custom_flags(
     custom_args: List[str],
     strip_spec: bool = True,
@@ -214,9 +253,82 @@ def load_downloads():
     return dl
 
 
-downloads = load_downloads()
+downloads: Dict[str, Any] = {}
 runtime_state = {'active': None, 'pid': None}
-app = FastAPI(title='llmCode', docs_url='/api/docs', openapi_url='/api/openapi.json')
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    global downloads, _poller_started, proc, log_handle
+    sync_config()
+    with downloads_lock:
+        downloads = load_downloads()
+    _poller_stop.clear()
+    if not _poller_started:
+        _poller_started = True
+        threading.Thread(target=_status_poller, daemon=True, name='status-poller').start()
+    try:
+        yield
+    finally:
+        _poller_stop.set()
+        with lock:
+            stop_litellm_proxy()
+            if proc is not None and proc.poll() is None:
+                kill_process_tree(proc.pid)
+                proc = None
+            runtime_state['active'] = None
+            runtime_state['pid'] = None
+            if log_handle is not None:
+                try:
+                    log_handle.close()
+                except Exception:
+                    pass
+                log_handle = None
+
+
+app = FastAPI(title='llmCode', docs_url='/api/docs', openapi_url='/api/openapi.json', lifespan=_lifespan)
+
+_LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1', 'testserver'}
+
+
+def _is_loopback_bind() -> bool:
+    return os.environ.get('LLMCODE_DASH_HOST', '127.0.0.1').strip().lower() in ('127.0.0.1', 'localhost', '::1', '')
+
+
+@app.middleware('http')
+async def security_guard_middleware(request: Request, call_next):
+    """Enforces Host/Origin CSRF checks on loopback and Bearer/Header token auth on non-loopback binds."""
+    path = request.url.path
+    if path == '/api/health':
+        return await call_next(request)
+
+    is_loopback = _is_loopback_bind()
+    if is_loopback:
+        host_hdr = (request.headers.get('host') or '').strip().lower()
+        hostname = host_hdr.split(']')[0].lstrip('[') if host_hdr.startswith('[') else host_hdr.split(':')[0]
+        if hostname and hostname not in _LOOPBACK_HOSTS:
+            return JSONResponse(status_code=403, content={'detail': 'Invalid Host header'})
+        if path.startswith('/api/') and request.method.upper() not in ('GET', 'HEAD', 'OPTIONS'):
+            for hdr_name in ('origin', 'referer'):
+                hdr_val = request.headers.get(hdr_name)
+                if hdr_val:
+                    parsed = urllib.parse.urlparse(hdr_val)
+                    if (parsed.hostname or '').lower() not in _LOOPBACK_HOSTS:
+                        return JSONResponse(status_code=403, content={'detail': 'Cross-origin request blocked'})
+    elif path.startswith('/api/'):
+        expected = os.environ.get('LLMCODE_DASH_TOKEN') or DASH_TOKEN
+        auth_hdr = request.headers.get('authorization') or ''
+        tok = request.headers.get('x-llmcode-token') or (auth_hdr[7:].strip() if auth_hdr.lower().startswith('bearer ') else '')
+        if not tok or not secrets.compare_digest(tok, expected):
+            return JSONResponse(status_code=401, content={'detail': 'Dashboard session token required for non-loopback access'})
+
+    return await call_next(request)
+
+
+@app.get('/api/health')
+def dash_health():
+    """Unauthenticated liveness probe for CLI startup checks without exposing secrets."""
+    return {'ok': True}
 
 
 @app.exception_handler(RequestValidationError)
@@ -431,7 +543,7 @@ class HarnessLaunch(BaseModel):
     mlx_trust_remote_code: bool = False
     custom_flags: str = ''
     restore_history: bool = False
-    session_id: str = ''
+    session_id: str = Field(default='', pattern=r'^[a-zA-Z0-9_-]{0,128}$')
 
 
 class OpenCodeLaunch(HarnessLaunch):
@@ -453,7 +565,16 @@ class SequenceRunRequest(BaseModel):
     timeout_sec: int = Field(default=300, ge=5, le=3600)
 
 
-HF_REPO_RE = re.compile(r'^[\w.-]+/[\w.-]+$')
+HF_REPO_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*$')
+
+
+def is_valid_hf_repo(repo: str) -> bool:
+    """Validates Hugging Face org/repo identifiers while blocking path traversal segments."""
+    raw = (repo or '').strip()
+    if not HF_REPO_RE.fullmatch(raw):
+        return False
+    org, name = raw.split('/', 1)
+    return '..' not in org and '..' not in name and org not in ('.', '..') and name not in ('.', '..')
 
 
 def is_hf_model_dir(d: Path) -> bool:
@@ -514,7 +635,7 @@ def safe_model_path(path, backend: str = 'llama.cpp'):
     """Validates a GGUF file path or, for MLX, a local safetensors directory under MODEL_DIR or HF repo ID."""
     raw = str(path or '').strip()
     if backend == 'mlx':
-        if HF_REPO_RE.fullmatch(raw) and not Path(raw).is_absolute():
+        if is_valid_hf_repo(raw) and not Path(raw).is_absolute():
             # Allow HF repo ID passthrough unless it points to an existing local dir inside MODEL_DIR
             local_cand = (MODEL_DIR / raw).resolve()
             if local_cand.is_relative_to(MODEL_DIR) and is_hf_model_dir(local_cand):
@@ -637,6 +758,13 @@ def system_status():
         elif sys.platform == 'darwin':
             total_b = int(subprocess.check_output(['sysctl', '-n', 'hw.memsize'], text=True, timeout=2).strip())
             vm_out = subprocess.check_output(['vm_stat'], text=True, timeout=2)
+            page_size = 4096
+            try:
+                page_size = int(os.sysconf('SC_PAGE_SIZE'))
+            except Exception:
+                pm = re.search(r'page size of (\d+) bytes', vm_out)
+                if pm:
+                    page_size = int(pm.group(1))
             free_pages = 0
             for line in vm_out.splitlines():
                 if 'Pages free' in line or 'Pages inactive' in line or 'Pages speculative' in line:
@@ -645,7 +773,7 @@ def system_status():
                         free_pages += int(m.group(1))
             mem = {
                 'total_mb': total_b // (1024 * 1024),
-                'available_mb': (free_pages * 4096) // (1024 * 1024),
+                'available_mb': (free_pages * page_size) // (1024 * 1024),
             }
         else:
             rows = {}
@@ -691,7 +819,7 @@ _status_cache_lock = threading.Lock()
 
 def _status_poller(interval=3.0):
     """Refreshes slow probes off the request path so /api/status never blocks on llama-server or nvidia-smi."""
-    while True:
+    while not _poller_stop.is_set():
         try:
             health = server_health()
             system = system_status()
@@ -700,10 +828,7 @@ def _status_poller(interval=3.0):
                 _status_cache['system'] = system
         except Exception:
             pass
-        time.sleep(interval)
-
-
-threading.Thread(target=_status_poller, daemon=True, name='status-poller').start()
+        _poller_stop.wait(interval)
 
 
 @app.get('/api/status')
@@ -1062,7 +1187,7 @@ def launch_backend_process(backend, path, params):
     mmproj_mode = getattr(params, 'mmproj_mode', 'auto') or 'auto'
 
     ext_flags = build_context_extension_flags(backend, ctx_ext, orig_ctx=orig_ctx)
-    raw_custom_args = [arg for arg in params.custom_flags.split() if arg.strip()] if getattr(params, 'custom_flags', None) else []
+    raw_custom_args = parse_and_sanitize_custom_flags(getattr(params, 'custom_flags', '') or '')
 
     want_mtp = (mtp_mode == 'on') or (mtp_mode == 'auto' and nextn_layers > 0)
     mtp_active = False
@@ -1107,6 +1232,8 @@ def launch_backend_process(backend, path, params):
             draft_ref = safe_model_path(draft_model, backend='mlx')
             args.extend(['--draft-model', str(draft_ref)])
         if getattr(params, 'mlx_trust_remote_code', False):
+            if not _is_loopback_bind():
+                raise HTTPException(403, 'mlx_trust_remote_code is disabled when dashboard is bound to non-loopback host')
             args.append('--trust-remote-code')
         args.extend(custom_args)
 
@@ -1167,15 +1294,6 @@ def launch_backend_process(backend, path, params):
         if getattr(params, 'reasoning', True):
             modelfile_content.append("PARAMETER think true")
         modelfile_path.write_text("\n".join(modelfile_content) + "\n", encoding='utf-8')
-
-        # Register/create model in Ollama library so Continue and OpenAI endpoints recognise it
-        ollama_model_name = getattr(params, 'alias', 'ollama') or 'ollama'
-        try:
-            create_cmd = [str(ollama_bin), 'create', ollama_model_name, '-f', str(modelfile_path)]
-            subprocess.run(create_cmd, check=True, capture_output=True, timeout=120, **no_window_kwargs())
-        except Exception as e:
-            append_log(f"[WARN] Failed to pre-register model in Ollama: {e}")
-
         args = [str(ollama_bin), 'serve']
         args.extend(custom_args)
 
@@ -1267,6 +1385,12 @@ def launch_backend_process(backend, path, params):
             **no_window_kwargs(),
         )
     except Exception as e:
+        if log_handle is not None:
+            try:
+                log_handle.close()
+            except Exception:
+                pass
+            log_handle = None
         append_log(f"[ERROR] Failed to spawn {backend}: {e}")
         raise HTTPException(500, f"Failed to spawn {backend}: {e}")
 
@@ -1274,11 +1398,39 @@ def launch_backend_process(backend, path, params):
     time.sleep(0.35)
     if proc.poll() is not None:
         exit_code = proc.returncode
+        if log_handle is not None:
+            try:
+                log_handle.close()
+            except Exception:
+                pass
+            log_handle = None
         append_log(f"[ERROR] {backend} exited immediately with code {exit_code} (0x{exit_code & 0xFFFFFFFF:08X})")
         raise HTTPException(
             500,
             f"{backend} exited immediately (code {exit_code}). Check Server Console Logs for details."
         )
+
+    if backend == 'ollama':
+        # Register model against the newly started Ollama daemon on 127.0.0.1:PORT
+        ollama_model_name = getattr(params, 'alias', 'ollama') or 'ollama'
+        modelfile_path = STORE / 'Modelfile'
+        ready = False
+        deadline = time.time() + 15.0
+        while time.time() < deadline and proc.poll() is None:
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{PORT}/api/tags', timeout=1):
+                    ready = True
+                    break
+            except Exception:
+                time.sleep(0.3)
+        if ready:
+            try:
+                create_cmd = [str(ollama_bin), 'create', ollama_model_name, '-f', str(modelfile_path)]
+                subprocess.run(create_cmd, check=True, capture_output=True, timeout=120, env=env, **no_window_kwargs())
+            except Exception as e:
+                append_log(f"[WARN] Failed to register model in Ollama: {e}")
+        else:
+            append_log(f"[WARN] Ollama server did not become ready on 127.0.0.1:{PORT} within 15s for model registration.")
     display_name = path.name if isinstance(path, Path) else str(path)
     runtime_state['active'] = {
         'backend': backend,
@@ -1416,7 +1568,7 @@ def start(params: Deploy):
             'last_mlx_max_tokens': params.mlx_max_tokens,
             'last_mlx_draft_model': params.mlx_draft_model,
             'last_mlx_trust_remote_code': params.mlx_trust_remote_code,
-            'last_custom_flags': ' '.join(sanitize_managed_custom_flags(params.custom_flags.split())),
+            'last_custom_flags': ' '.join(sanitize_managed_custom_flags(parse_and_sanitize_custom_flags(params.custom_flags))),
         })
         cfg_now = load_config()
         oc_port = PORT + PROXY_PORT_OFFSET if params.backend == 'mlx' else PORT
@@ -1428,7 +1580,7 @@ def start(params: Deploy):
             daemon=True,
             name='harness-sync',
         ).start()
-        return {'ok': True, 'pid': proc.pid, 'command': args, 'message': f'[{params.backend}] launching; health may take time to become ready.'}
+        return {'ok': True, 'pid': proc.pid, 'command': mask_command_args(args), 'message': f'[{params.backend}] launching; health may take time to become ready.'}
 
 
 @app.post('/api/stop')
@@ -1444,6 +1596,9 @@ def stop():
                 pass
             log_handle = None
         if not alive():
+            proc = None
+            runtime_state['active'] = None
+            runtime_state['pid'] = None
             return {'ok': True, 'message': 'No dashboard-managed server running'}
         pid = proc.pid
         kill_process_tree(pid)
@@ -1451,6 +1606,9 @@ def stop():
             proc.wait(timeout=3)
         except Exception:
             pass
+        proc = None
+        runtime_state['active'] = None
+        runtime_state['pid'] = None
         return {'ok': True, 'message': f'Stopped dashboard-managed process {pid}'}
 
 
@@ -1499,7 +1657,7 @@ def _is_mlx_snapshot_file(rel_path: str) -> bool:
 
 @app.get('/api/hf/files')
 def hf_files(repo: str, format: str = 'gguf'):
-    if not re.fullmatch(r'[\w.-]+/[\w.-]+', repo):
+    if not is_valid_hf_repo(repo):
         raise HTTPException(400, 'Invalid repo id')
     try:
         result = http_json('https://huggingface.co/api/models/' + repo + '/tree/main?recursive=true&expand=false', timeout=20)
@@ -1519,14 +1677,14 @@ def hf_files(repo: str, format: str = 'gguf'):
 
 @app.post('/api/hf/download')
 def hf_download(d: Download):
-    if not re.fullmatch(r'[\w.-]+/[\w.-]+', d.repo):
+    if not is_valid_hf_repo(d.repo):
         raise HTTPException(400, 'Invalid repo id')
 
     dest_dir = MODEL_DIR / d.repo.replace('/', '__')
 
     if d.format == 'mlx':
         dl_id = f"{d.repo}:mlx-snapshot"
-        with lock:
+        with downloads_lock:
             if dl_id in downloads and downloads[dl_id]['state'] == 'downloading':
                 raise HTTPException(409, 'Download already running')
             downloads[dl_id] = {
@@ -1548,7 +1706,7 @@ def hf_download(d: Download):
                 if not items:
                     raise RuntimeError('No MLX model files found in repository')
                 total = sum(sz for _, sz in items)
-                with lock:
+                with downloads_lock:
                     downloads[dl_id]['total'] = total
                     save_downloads()
                 dest_dir.mkdir(parents=True, exist_ok=True)
@@ -1574,16 +1732,16 @@ def hf_download(d: Download):
                             f.write(chunk)
                             received += len(chunk)
                             elapsed = max(0.1, time.time() - t0)
-                            with lock:
+                            with downloads_lock:
                                 downloads[dl_id]['received'] = received
                                 downloads[dl_id]['speed_mb_s'] = round((received / elapsed) / 1e6, 2)
                     os.replace(part_path, target)
-                with lock:
+                with downloads_lock:
                     downloads[dl_id]['state'] = 'complete'
                     downloads[dl_id]['completed'] = datetime.now().isoformat()
                     save_downloads()
             except Exception as e:
-                with lock:
+                with downloads_lock:
                     downloads[dl_id]['state'] = 'error'
                     downloads[dl_id]['error'] = str(e)
                     save_downloads()
@@ -1592,13 +1750,13 @@ def hf_download(d: Download):
         t.start()
         return {'ok': True, 'id': dl_id, 'message': 'MLX snapshot download started in background'}
 
-    if not d.filename.lower().endswith('.gguf') or '/' in d.filename or '\\' in d.filename:
+    if not d.filename.lower().endswith('.gguf') or '/' in d.filename or '\\' in d.filename or '..' in d.filename:
         raise HTTPException(400, 'Invalid filename (must be GGUF filename without subdirectories)')
 
     dest_path = dest_dir / d.filename
 
     dl_id = f"{d.repo}:{d.filename}"
-    with lock:
+    with downloads_lock:
         if dl_id in downloads and downloads[dl_id]['state'] == 'downloading':
             raise HTTPException(409, 'Download already running')
         downloads[dl_id] = {
@@ -1618,7 +1776,7 @@ def hf_download(d: Download):
             t0 = time.time()
             with urllib.request.urlopen(req, timeout=30) as resp, open(part_path, 'wb') as f:
                 total = int(resp.headers.get('Content-Length', 0))
-                with lock:
+                with downloads_lock:
                     downloads[dl_id]['total'] = total
                     save_downloads()
                 buf_size = 1024 * 1024
@@ -1630,16 +1788,16 @@ def hf_download(d: Download):
                     f.write(chunk)
                     received += len(chunk)
                     elapsed = max(0.1, time.time() - t0)
-                    with lock:
+                    with downloads_lock:
                         downloads[dl_id]['received'] = received
                         downloads[dl_id]['speed_mb_s'] = round((received / elapsed) / 1e6, 2)
-            part_path.rename(dest_path)
-            with lock:
+            os.replace(part_path, dest_path)
+            with downloads_lock:
                 downloads[dl_id]['state'] = 'complete'
                 downloads[dl_id]['completed'] = datetime.now().isoformat()
                 save_downloads()
         except Exception as e:
-            with lock:
+            with downloads_lock:
                 downloads[dl_id]['state'] = 'error'
                 downloads[dl_id]['error'] = str(e)
                 save_downloads()
@@ -1651,7 +1809,7 @@ def hf_download(d: Download):
 
 @app.get('/api/downloads')
 def list_downloads():
-    with lock:
+    with downloads_lock:
         return {'downloads': list(downloads.values())}
 
 
@@ -1660,12 +1818,34 @@ def get_settings():
     return load_settings()
 
 
+def _allowed_workspace_roots() -> List[Path]:
+    """Returns allowed base roots for directory browsing and RAG indexing."""
+    roots = [HOME.resolve(), REPO_ROOT.resolve()]
+    extra = os.environ.get('LLMCODE_WORKSPACE_ROOTS', '').strip()
+    if extra:
+        for item in extra.split(os.pathsep):
+            if item.strip():
+                try:
+                    roots.append(Path(item.strip()).expanduser().resolve())
+                except Exception:
+                    pass
+    return roots
+
+
+def _safe_workspace_dir(raw_dir: str) -> Path:
+    """Validates that a workspace directory exists and sits within an allowed root."""
+    target = Path(raw_dir).expanduser().resolve()
+    if not target.is_dir():
+        raise HTTPException(400, f'Workspace directory does not exist: {target}')
+    if not any(target == r or target.is_relative_to(r) for r in _allowed_workspace_roots()):
+        raise HTTPException(403, f'Workspace directory outside allowed roots: {target}')
+    return target
+
+
 @app.post('/api/rag/index')
 def api_rag_index(req: RAGIndexRequest):
     """Indexes the specified workspace directory into config/rag_index.json & config/rag_context.md."""
-    target = Path(req.project_dir or load_settings().get('last_project_dir', str(REPO_ROOT))).expanduser().resolve()
-    if not target.is_dir():
-        raise HTTPException(400, f'Workspace directory does not exist: {target}')
+    target = _safe_workspace_dir(req.project_dir or load_settings().get('last_project_dir', str(REPO_ROOT)))
     res = index_workspace(target)
     append_log(f"[RAG] Indexed {res['file_count']} files ({res['chunk_count']} chunks) in {target}")
     return res
@@ -1674,9 +1854,7 @@ def api_rag_index(req: RAGIndexRequest):
 @app.post('/api/rag/query')
 def api_rag_query(req: RAGQueryRequest):
     """Retrieves top relevant workspace chunks for a query and updates config/rag_context.md."""
-    target = Path(req.project_dir or load_settings().get('last_project_dir', str(REPO_ROOT))).expanduser().resolve()
-    if not target.is_dir():
-        raise HTTPException(400, f'Workspace directory does not exist: {target}')
+    target = _safe_workspace_dir(req.project_dir or load_settings().get('last_project_dir', str(REPO_ROOT)))
     ctx_file = generate_rag_context_file(target, query=req.query, top_k=req.top_k)
     chunks = retrieve_chunks(query=req.query, top_k=req.top_k, project_dir=target)
     return {
@@ -1690,9 +1868,14 @@ def api_rag_query(req: RAGQueryRequest):
 
 @app.get('/api/directories')
 def list_directories(base: str = ''):
-    current = Path(base).expanduser().resolve() if base else HOME
-    if not current.is_dir():
-        current = HOME
+    roots = _allowed_workspace_roots()
+    if base:
+        cand = Path(base).expanduser().resolve()
+        if not cand.is_dir() or not any(cand == r or cand.is_relative_to(r) for r in roots):
+            raise HTTPException(403, 'Directory outside allowed workspace roots')
+        current = cand
+    else:
+        current = HOME.resolve()
     dirs = []
     try:
         for entry in os.scandir(current):
@@ -1701,9 +1884,10 @@ def list_directories(base: str = ''):
     except PermissionError:
         pass
     dirs.sort(key=lambda d: d['name'].lower())
+    parent_allowed = any(current.parent == r or current.parent.is_relative_to(r) for r in roots)
     return {
         'current': str(current),
-        'parent': str(current.parent) if current.parent != current else str(current),
+        'parent': str(current.parent) if (current.parent != current and parent_allowed) else str(current),
         'directories': dirs,
     }
 
@@ -1787,145 +1971,15 @@ def write_opencode_config(
     context_limit: Optional[int] = None,
     mcp_servers: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Path:
-    """
-    Writes or updates the global OpenCode configuration (~/.config/opencode/opencode.jsonc)
-    using the official OpenCode v2 schema (providers, permissions array, mcp.servers map).
-    """
-    cfg_path = GLOBAL_OPENCODE_CONFIG
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    data = {}
-    if cfg_path.is_file():
-        try:
-            data = json.loads(cfg_path.read_text(encoding='utf-8'))
-        except Exception:
-            data = {}
-    data.setdefault('$schema', 'https://opencode.ai/config.json')
-
-    # Prune legacy v1 keys
-    data.pop('provider', None)
-    data.pop('permission', None)
-
-    providers = data.setdefault('providers', {})
-
-    # Resolve active context limit
-    ctx = context_limit
-    if not ctx:
-        try:
-            st = json.loads(DEPLOY_STATE_FILE.read_text(encoding='utf-8'))
-            ctx = int(st.get('last_context', 0))
-        except Exception:
-            ctx = 0
-    if not ctx or ctx <= 0:
-        ctx = 16384
-
-    out_limit = min(4096, max(1024, ctx // 8))
-
-    model_entry = {
-        'name': alias,
-        'capabilities': {
-            'tools': True,
-            'reasoning': {
-                'supported': True,
-                'effort': ['low', 'medium', 'high', 'xhigh'],
-            },
-        },
-        'limit': {
-            'context': ctx,
-            'output': out_limit,
-        },
-        'variants': [
-            {'id': 'low', 'settings': {'reasoningEffort': 'low'}},
-            {'id': 'medium', 'settings': {'reasoningEffort': 'medium'}},
-            {'id': 'high', 'settings': {'reasoningEffort': 'high'}},
-            {'id': 'xhigh', 'settings': {'reasoningEffort': 'xhigh'}},
-        ],
-    }
-
-    provider_entry = {
-        'package': 'aisdk:@ai-sdk/openai-compatible',
-        'name': f'llmCode ({alias})',
-        'settings': {
-            'baseURL': f'http://127.0.0.1:{port}/v1',
-            'apiKey': f'{{file:{API_KEY_FILE.as_posix()}}}',
-            'timeout': 600000,
-        },
-        'models': {
-            alias: model_entry,
-        },
-    }
-
-    providers['llmcode'] = provider_entry
-
-    data['model'] = f'llmcode/{alias}'
-    data['default_agent'] = 'build'
-    data['permissions'] = [
-        {'action': p, 'resource': '*', 'effect': 'allow'}
-        for p in ('read', 'edit', 'glob', 'grep', 'list', 'shell', 'subagent', 'todowrite', 'question')
-    ]
-
-    instr_list = []
-    global_instr = HOME / '.config' / 'opencode' / 'instructions.md'
-    if global_instr.is_file():
-        instr_list.append(str(global_instr.resolve()))
-    if rag_context_file and rag_context_file.is_file():
-        instr_list.append(str(rag_context_file.resolve()))
-    if instr_list:
-        data['instructions'] = instr_list
-
-    # Modern OpenCode v2 mcp.servers map adhering to strict opt-in while supporting backward compatibility
-    mcp_root = data.setdefault('mcp', {})
-    # Strip deprecated root-level MCP server keys to avoid duplicate declarations
-    for k in list(mcp_root.keys()):
-        if k not in ('servers', 'timeout'):
-            mcp_root.pop(k, None)
-
-    servers_map = mcp_root.setdefault('servers', {})
-    servers_map.clear()
-
-    selected = mcp_servers if mcp_servers is not None else get_configured_mcp_servers()
-    # Populate all standard catalog servers; mark active if in selected, else disabled for easy toggle
-    for mcp_name, cat_spec in DEFAULT_MCP_CATALOG.items():
-        is_active = bool(selected and mcp_name in selected)
-        active_spec = selected.get(mcp_name, {}) if is_active else {}
-        cmd = active_spec.get('command') or cat_spec.get('command') or ''
-        args = active_spec.get('args') if active_spec.get('args') is not None else cat_spec.get('args', [])
-        env = active_spec.get('env') or {}
-        entry: Dict[str, Any] = {
-            'type': 'local',
-            'command': [cmd] + list(args),
-            'disabled': not is_active,
-        }
-        if env:
-            entry['environment'] = env
-        servers_map[mcp_name] = entry
-
-    # Append any custom servers passed in selected not present in default catalog
-    if selected:
-        for name, spec in selected.items():
-            if name not in servers_map:
-                cmd = spec.get('command') or ''
-                args = spec.get('args') or []
-                env = spec.get('env') or {}
-                entry = {
-                    'type': 'local',
-                    'command': [cmd] + list(args),
-                    'disabled': False,
-                }
-                if env:
-                    entry['environment'] = env
-                servers_map[name] = entry
-
-    cfg_path.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
-
-    # Clean up any legacy per-project opencode.json so global config takes precedence everywhere
-    if project_dir and project_dir.is_dir():
-        legacy_proj_cfg = project_dir / 'opencode.json'
-        if legacy_proj_cfg.is_file() and legacy_proj_cfg.resolve() != cfg_path.resolve():
-            try:
-                legacy_proj_cfg.unlink()
-            except Exception:
-                pass
-    return cfg_path
+    """Delegates to `src.common.harness_config.write_opencode_config` using app's HOME/GLOBAL_OPENCODE_CONFIG."""
+    return _write_opencode_config(
+        project_dir, alias, port,
+        rag_context_file=rag_context_file,
+        context_limit=context_limit,
+        mcp_servers=mcp_servers,
+        config_path=GLOBAL_OPENCODE_CONFIG,
+        home=HOME,
+    )
 
 
 def launch_harness_by_id(harness_id: str, params: HarnessLaunch) -> Dict[str, Any]:
@@ -1984,7 +2038,7 @@ def launch_harness_by_id(harness_id: str, params: HarnessLaunch) -> Dict[str, An
         'last_spec_draft_n_max': params.spec_draft_n_max,
         'last_spec_draft_p_min': params.spec_draft_p_min,
         'last_mmproj_mode': params.mmproj_mode,
-        'last_custom_flags': ' '.join(sanitize_managed_custom_flags(params.custom_flags.split())),
+        'last_custom_flags': ' '.join(sanitize_managed_custom_flags(parse_and_sanitize_custom_flags(params.custom_flags))),
         'last_project_dir': str(project),
     })
 

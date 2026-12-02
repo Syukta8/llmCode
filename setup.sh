@@ -21,8 +21,7 @@ NON_INTERACTIVE=0
 PASSTHROUGH_ARGS=()
 for arg in "$@"; do
     if [[ "$arg" == "--uninstall" ]]; then
-        python3 "$SCRIPT_DIR/llmcode.py" setup "$@"
-        exit 0
+        exec python3 "$SCRIPT_DIR/llmcode.py" setup "$@"
     elif [[ "$arg" == "--full" ]]; then
         IS_FULL=1
     elif [[ "$arg" == "-y" || "$arg" == "--yes" || "$arg" == "--non-interactive" ]]; then
@@ -81,7 +80,11 @@ if [[ -z "$PYTHON_BIN" ]] && command -v python3 &>/dev/null; then
 fi
 
 if [[ -z "$PYTHON_BIN" ]]; then
-    echo "[MISSING] Compatible Python 3.10 - 3.12 not found (required for agent wheel compatibility)."
+    echo "[MISSING] Compatible Python 3.10 - 3.13 not found (required for agent wheel compatibility)."
+    if [[ "$NON_INTERACTIVE" == "1" || ! -t 0 ]]; then
+        echo "Manual guidance: Install Python 3.11 or 3.12 via system package manager or https://www.python.org"
+        exit 1
+    fi
     read -r -p "Permit auto-install of Python 3.12 now? [y/N]: " ans
     if [[ "$ans" =~ ^[Yy]$ ]]; then
         if [[ "$OS_NAME" == "Darwin" ]]; then
@@ -119,6 +122,10 @@ if [[ ! -d "$VENV_DIR" ]]; then
     if ! "$PYTHON_BIN" -m venv "$VENV_DIR"; then
         echo "[MISSING] python3-venv package required."
         if command -v apt-get &>/dev/null; then
+            if [[ "$NON_INTERACTIVE" == "1" || ! -t 0 ]]; then
+                echo "Run manually: sudo apt-get install -y python3-venv"
+                exit 1
+            fi
             read -r -p "Permit auto-install of python3-venv via apt? [y/N]: " ans
             if [[ "$ans" =~ ^[Yy]$ ]]; then
                 sudo apt-get update && sudo apt-get install -y python3-venv

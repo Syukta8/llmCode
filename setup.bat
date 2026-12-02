@@ -17,7 +17,7 @@ set "PASSTHROUGH_ARGS="
 for %%A in (%*) do (
     if /i "%%~A"=="--uninstall" (
         python "%SCRIPT_DIR%llmcode.py" setup %*
-        exit /b 0
+        exit /b !errorlevel!
     ) else if /i "%%~A"=="--full" (
         set "IS_FULL=1"
     ) else if /i "%%~A"=="-y" (
@@ -76,7 +76,11 @@ if not defined BASE_PY py -3.10 --version >nul 2>&1 && set "BASE_PY=py -3.10"
 if not defined BASE_PY python -c "import sys; sys.exit(0 if sys.version_info[0] == 3 and sys.version_info[1] in (10, 11, 12, 13) else 1)" >nul 2>&1 && set "BASE_PY=python"
 
 if not defined BASE_PY (
-    echo [MISSING] Python 3.10 to 3.12 not found in PATH.
+    echo [MISSING] Python 3.10 to 3.13 not found in PATH.
+    if "!NON_INTERACTIVE!"=="1" (
+        echo Manual guidance: Install Python 3.12 from https://www.python.org/downloads/ and check "Add Python to PATH".
+        exit /b 1
+    )
     set /p "AUTO_PY=Permit auto-install of Python 3.12 via winget? [y/N]: "
     if /i "!AUTO_PY!"=="y" (
         winget install -e --id "Python.Python.3.12" --source winget

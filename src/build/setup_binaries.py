@@ -45,6 +45,31 @@ from src.common.paths import (
 from src.common.process import stop_all_services
 
 
+def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
+    """Extracts a ZIP archive into dest_dir while blocking Zip Slip path traversal."""
+    dest_resolved = dest_dir.resolve()
+    with zipfile.ZipFile(archive_path, 'r') as zf:
+        for member in zf.infolist():
+            target = (dest_resolved / member.filename).resolve()
+            if not target.is_relative_to(dest_resolved):
+                raise ValueError(f"Unsafe ZIP member path blocked: {member.filename}")
+        zf.extractall(dest_resolved)
+
+
+def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
+    """Extracts a tar.gz archive into dest_dir while blocking Tar Slip path traversal."""
+    dest_resolved = dest_dir.resolve()
+    with tarfile.open(archive_path, 'r:gz') as tf:
+        for member in tf.getmembers():
+            target = (dest_resolved / member.name).resolve()
+            if not target.is_relative_to(dest_resolved):
+                raise ValueError(f"Unsafe TAR member path blocked: {member.name}")
+        if sys.version_info >= (3, 12):
+            tf.extractall(dest_resolved, filter='data')
+        else:
+            tf.extractall(dest_resolved)
+
+
 def _prompt_choice(prompt_text: str, valid_choices: List[str], default: str, non_interactive: bool = False) -> str:
     """Prompts user for a choice when running interactively, or returns default when non-interactive."""
     if non_interactive or not sys.stdin.isatty():
@@ -1119,11 +1144,9 @@ def download_prebuilt_llama_cpp(accel: str) -> bool:
             return False
         try:
             if archive_path.name.endswith('.zip'):
-                with zipfile.ZipFile(archive_path, 'r') as zf:
-                    zf.extractall(dest_dir)
+                _safe_extract_zip(archive_path, dest_dir)
             elif archive_path.name.endswith(('.tar.gz', '.tgz')):
-                with tarfile.open(archive_path, 'r:gz') as tf:
-                    tf.extractall(dest_dir)
+                _safe_extract_tar(archive_path, dest_dir)
             return True
         finally:
             archive_path.unlink(missing_ok=True)
@@ -1228,7 +1251,11 @@ def download_prebuilt_koboldcpp(accel: str) -> bool:
     elif plat == 'macos':
         asset_name = 'koboldcpp-mac-arm64' if platform.machine().lower() in ('arm64', 'aarch64') else 'koboldcpp-mac-x64'
     else:
-        asset_name = 'koboldcpp-linux-x64-cuda1210' if accel == 'cuda' else 'koboldcpp-linux-x64-nocuda'
+        is_arm64 = platform.machine().lower() in ('arm64', 'aarch64')
+        if is_arm64:
+            asset_name = 'koboldcpp-linux-arm64'
+        else:
+            asset_name = 'koboldcpp-linux-x64-cuda1210' if accel == 'cuda' else 'koboldcpp-linux-x64-nocuda'
 
     url = f"https://github.com/LostRuins/koboldcpp/releases/latest/download/{asset_name}"
     try:
@@ -1290,12 +1317,12 @@ def download_prebuilt_ollama() -> bool:
     plat_dir.mkdir(parents=True, exist_ok=True)
 
     if plat == 'windows':
-        url = "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip"
-        archive = dist_dir / "ollama-windows-amd64.zip"
+        win_arch = 'arm64' if platform.machine().lower() in ('arm64', 'aarch64') else 'amd64'
+        url = f"https://github.com/ollama/ollama/releases/latest/download/ollama-windows-{win_arch}.zip"
+        archive = dist_dir / f"ollama-windows-{win_arch}.zip"
         try:
             download_file(url, archive)
-            with zipfile.ZipFile(archive, 'r') as zf:
-                zf.extractall(plat_dir)
+            _safe_extract_zip(archive, plat_dir)
             archive.unlink(missing_ok=True)
             return True
         except Exception as e:
@@ -1307,8 +1334,7 @@ def download_prebuilt_ollama() -> bool:
         archive = dist_dir / "ollama-darwin.tgz"
         try:
             download_file(url, archive)
-            with tarfile.open(archive, 'r:gz') as tf:
-                tf.extractall(dist_dir)
+            _safe_extract_tar(archive, dist_dir)
             archive.unlink(missing_ok=True)
             extracted_bin = dist_dir / 'ollama'
             if not extracted_bin.is_file():
@@ -1336,8 +1362,7 @@ def download_prebuilt_ollama() -> bool:
         archive = dist_dir / f"ollama-linux-{arch}.tgz"
         try:
             download_file(url, archive)
-            with tarfile.open(archive, 'r:gz') as tf:
-                tf.extractall(dist_dir)
+            _safe_extract_tar(archive, dist_dir)
             archive.unlink(missing_ok=True)
             bin_path = dist_dir / 'bin' / 'ollama'
             if bin_path.is_file():
@@ -1634,11 +1659,9 @@ def _install_opencode_into_venv(venv_dir: Path, non_interactive: bool = False) -
             extract_tmp = venv_bin_dir / '_opencode_tmp'
             extract_tmp.mkdir(parents=True, exist_ok=True)
             if tmp_archive.name.endswith('.zip'):
-                with zipfile.ZipFile(tmp_archive, 'r') as zf:
-                    zf.extractall(extract_tmp)
+                _safe_extract_zip(tmp_archive, extract_tmp)
             else:
-                with tarfile.open(tmp_archive, 'r:gz') as tf:
-                    tf.extractall(extract_tmp)
+                _safe_extract_tar(tmp_archive, extract_tmp)
             tmp_archive.unlink(missing_ok=True)
 
             for p in extract_tmp.rglob(exe_name):
@@ -1740,7 +1763,7 @@ def _ensure_npm_available(non_interactive: bool = False) -> Optional[str]:
     npm_exe = shutil.which('npm')
     if npm_exe:
         return npm_exe
-    plat = get_platform()
+    plat = get_platform_name()
     cmd = _pkg_install_cmd(plat, 'nodejs')
     if not cmd:
         return None
@@ -1801,8 +1824,8 @@ def setup_mcp_servers(non_interactive: bool = False) -> Dict[str, Any]:
         DEFAULT_MCP_CATALOG,
         write_claude_mcp_config,
         write_codex_profile,
+        write_opencode_config,
     )
-    from src.LLMServer.app import write_opencode_config
     from src.common.paths import load_config
 
     print("\n=== Model Context Protocol (MCP) Servers Setup (Optional) ===")
@@ -2127,8 +2150,8 @@ def uninstall_all(repo_root: Optional[Path] = None, non_interactive: bool = Fals
     print("This will permanently remove:")
     print(f"  - Virtualenv & CLI agents : {root / 'src' / 'LLMServer' / '.venv'}")
     print(f"  - Engine sources & builds : {root / 'src' / 'llama.cpp'}, koboldcpp, ollama")
-    print(f"  - Prebuilt binaries       : {root / 'bin' / '*'}")
-    print(f"  - All downloaded models   : {root / 'models' / '*.gguf'}")
+    print(f"  - Prebuilt binaries/venvs : {root / 'bin' / '*'} (including bin/macos/mlx-venv)")
+    print(f"  - All downloaded models   : {root / 'models'} (GGUF & MLX)")
     print(f"  - Config & Logs           : {root / 'config'}, {root / 'logs'}")
 
     ans = _prompt_choice(
@@ -2143,6 +2166,13 @@ def uninstall_all(repo_root: Optional[Path] = None, non_interactive: bool = Fals
 
     if root == REPO_ROOT:
         stop_all_services()
+
+    # 0. Clean up llmCode-managed harness shims and isolated configs without breaking user cloud CLIs
+    try:
+        from src.common.harness_config import cleanup_agent_configs
+        cleanup_agent_configs(venv_dir=root / 'src' / 'LLMServer' / '.venv')
+    except Exception:
+        pass
 
     # 1. Remove virtualenv and engine source directories
     dirs_to_remove = [

@@ -357,7 +357,7 @@ class TestHarnessIntegration(unittest.TestCase):
             app_mod._sync_external_harnesses('llamacpp', 65536, 'sk-test')
 
         mock_proxy.assert_called_once_with(f'http://127.0.0.1:{app_mod.PORT}', app_mod.PORT, 'llamacpp', 'sk-test')
-        parsed = json.loads((self.home_dir / '.claude' / 'settings.json').read_text(encoding='utf-8'))
+        parsed = json.loads((self.home_dir / '.claude' / 'llmcode.settings.json').read_text(encoding='utf-8'))
         self.assertEqual(parsed['env']['ANTHROPIC_BASE_URL'], 'http://127.0.0.1:8180')
         self.assertIn('apiKeyHelper', parsed)
 
