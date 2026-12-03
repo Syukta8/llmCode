@@ -40,6 +40,7 @@ from src.common.paths import (
     write_secret,
 )
 from src.common.process import detect_terminal, spawn_in_terminal, kill_process_tree
+from src.common.ssl_utils import get_ssl_context
 from src.common.rag import (
     RAG_CONTEXT_FILE,
     RAG_INDEX_FILE,
@@ -673,7 +674,7 @@ def alive():
 
 
 def http_json(url, timeout=8):
-    with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'LocalLLM-Control-Center/0.1'}), timeout=timeout) as r:
+    with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'LocalLLM-Control-Center/0.1'}), timeout=timeout, context=get_ssl_context()) as r:
         return json.loads(r.read(3_000_000))
 
 
@@ -1823,7 +1824,7 @@ def hf_download(d: Download):
                     part_path = target.with_name(target.name + '.part')
                     url = f"https://huggingface.co/{d.repo}/resolve/main/{urllib.parse.quote(rel_path)}"
                     req = urllib.request.Request(url, headers={'User-Agent': 'llmCode/1.0'})
-                    with urllib.request.urlopen(req, timeout=30) as resp, open(part_path, 'wb') as f:
+                    with urllib.request.urlopen(req, timeout=30, context=get_ssl_context()) as resp, open(part_path, 'wb') as f:
                         while True:
                             chunk = resp.read(buf_size)
                             if not chunk:
@@ -1873,7 +1874,7 @@ def hf_download(d: Download):
             url = f"https://huggingface.co/{d.repo}/resolve/main/{d.filename}"
             req = urllib.request.Request(url, headers={'User-Agent': 'llmCode/1.0'})
             t0 = time.time()
-            with urllib.request.urlopen(req, timeout=30) as resp, open(part_path, 'wb') as f:
+            with urllib.request.urlopen(req, timeout=30, context=get_ssl_context()) as resp, open(part_path, 'wb') as f:
                 total = int(resp.headers.get('Content-Length', 0))
                 with downloads_lock:
                     downloads[dl_id]['total'] = total

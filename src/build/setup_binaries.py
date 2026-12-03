@@ -43,6 +43,7 @@ from src.common.paths import (
     sync_config,
 )
 from src.common.process import stop_all_services
+from src.common.ssl_utils import get_ssl_context
 
 
 def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
@@ -845,7 +846,7 @@ def download_file(url: str, dest: Path) -> Path:
     print(f"Downloading {url} ...")
     dest.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={'User-Agent': 'llmCode-Installer/1.0'})
-    with urllib.request.urlopen(req, timeout=60) as resp, open(dest, 'wb') as f:
+    with urllib.request.urlopen(req, timeout=60, context=get_ssl_context()) as resp, open(dest, 'wb') as f:
         shutil.copyfileobj(resp, f)
     print(f"Saved to {dest}")
     return dest
@@ -1065,7 +1066,7 @@ def _fetch_llama_release_assets() -> List[Dict[str, Any]]:
     headers = {'User-Agent': 'llmCode-Installer/1.0'}
     try:
         req = urllib.request.Request("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10", headers=headers)
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with urllib.request.urlopen(req, timeout=15, context=get_ssl_context()) as r:
             releases = json.loads(r.read())
         for rel in releases:
             if rel.get('draft'):
@@ -1078,7 +1079,7 @@ def _fetch_llama_release_assets() -> List[Dict[str, Any]]:
 
     try:
         req = urllib.request.Request("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest", headers=headers)
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with urllib.request.urlopen(req, timeout=15, context=get_ssl_context()) as r:
             return json.loads(r.read()).get('assets', [])
     except Exception:
         return []
@@ -1608,7 +1609,7 @@ def _install_opencode_into_venv(venv_dir: Path, non_interactive: bool = False) -
     api_url = "https://api.github.com/repos/anomalyco/opencode/releases"
     req = urllib.request.Request(api_url, headers={'User-Agent': 'llmCode-Installer/1.0'})
     try:
-        with urllib.request.urlopen(req, timeout=12) as r:
+        with urllib.request.urlopen(req, timeout=12, context=get_ssl_context()) as r:
             releases = json.loads(r.read())
         rel = None
         if isinstance(releases, list):

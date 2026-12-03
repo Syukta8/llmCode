@@ -45,6 +45,7 @@ from src.common.process import (
     spawn_in_terminal,
     stop_all_services,
 )
+from src.common.ssl_utils import get_ssl_context
 
 
 def sanitize_system_path() -> None:
@@ -384,7 +385,7 @@ def _download_mlx_snapshot(repo: str, dest_dir: Path) -> int:
 
     tree_url = f"https://huggingface.co/api/models/{repo}/tree/main?recursive=true&expand=false"
     req = urllib.request.Request(tree_url, headers={'User-Agent': 'llmCode/1.0'})
-    with urllib.request.urlopen(req, timeout=25) as resp:
+    with urllib.request.urlopen(req, timeout=25, context=get_ssl_context()) as resp:
         tree = json.loads(resp.read(3_000_000))
     items = [
         f.get('path', '')
@@ -409,7 +410,7 @@ def _download_mlx_snapshot(repo: str, dest_dir: Path) -> int:
         url = f"https://huggingface.co/{repo}/resolve/main/{urllib.parse.quote(rel_path)}"
         print(f"  - {rel_path}")
         file_req = urllib.request.Request(url, headers={'User-Agent': 'llmCode/1.0'})
-        with urllib.request.urlopen(file_req, timeout=30) as resp, open(part_path, 'wb') as f:
+        with urllib.request.urlopen(file_req, timeout=30, context=get_ssl_context()) as resp, open(part_path, 'wb') as f:
             shutil.copyfileobj(resp, f)
         os.replace(part_path, target)
 
@@ -475,7 +476,7 @@ def cmd_download(args):
     except Exception:
         part_path = dest.with_name(dest.name + '.part')
         req = urllib.request.Request(url, headers={'User-Agent': 'llmCode/1.0'})
-        with urllib.request.urlopen(req, timeout=30) as resp, open(part_path, 'wb') as f:
+        with urllib.request.urlopen(req, timeout=30, context=get_ssl_context()) as resp, open(part_path, 'wb') as f:
             shutil.copyfileobj(resp, f)
         os.replace(part_path, dest)
 
