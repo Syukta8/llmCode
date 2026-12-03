@@ -199,22 +199,35 @@ def sanitize_managed_custom_flags(
     custom_args: List[str],
     strip_spec: bool = True,
     strip_mmproj: bool = True,
+    preserve_draft_tuning: bool = False,
 ) -> List[str]:
     """
-    Removes CLI flags managed by structured MTP and mmproj controls so legacy `custom_flags`
-    do not pass duplicate `--spec-type` or stale `--mmproj` paths from a previously selected model.
+    Removes CLI flags managed by structured speculative (MTP/DSpark) and mmproj controls so legacy
+    `custom_flags` do not pass duplicate `--spec-type`, `--spec-draft-model`, or stale `--mmproj` paths.
+    When `preserve_draft_tuning=True` (used for DSpark), explicit `--spec-draft-n-max`, `--spec-draft-n-min`,
+    and `--spec-draft-p-min` overrides in `custom_flags` are kept.
     """
     if not custom_args:
         return []
     spec_opts = {
         '--spec-type',
-        '--spec-draft-n-max',
-        '--spec-draft-n-min',
-        '--spec-draft-p-min',
+        '--spec-draft-model',
+        '--model-draft',
+        '-md',
+        '--spec-draft-ngl',
+        '-ngld',
+        '--gpu-layers-draft',
+        '--n-gpu-layers-draft',
         '--draft-p-min',
         '--draft-max',
         '--draft',
     }
+    if not preserve_draft_tuning:
+        spec_opts.update({
+            '--spec-draft-n-max',
+            '--spec-draft-n-min',
+            '--spec-draft-p-min',
+        })
     mmproj_opts = {'--mmproj'}
     cleaned: List[str] = []
     i = 0
@@ -482,7 +495,7 @@ class Deploy(BaseModel):
     main_gpu: int = Field(default=0, ge=0, le=16)
     split_mode: str = Field(default='layer', pattern='^(none|layer|row)$')
     lan_access: bool = False
-    mtp_mode: str = Field(default='auto', pattern=r'^(auto|on|off)$')
+    mtp_mode: str = Field(default='auto', pattern=r'^(auto|on|off|draft-mtp|draft-dspark)$')
     spec_draft_n_max: int = Field(default=16, ge=1, le=64)
     spec_draft_p_min: float = Field(default=0.75, ge=0.0, le=1.0)
     mmproj_mode: str = Field(default='auto', pattern=r'^(auto|off)$')
@@ -534,7 +547,7 @@ class HarnessLaunch(BaseModel):
     main_gpu: int = Field(default=0, ge=0, le=16)
     split_mode: str = Field(default='layer', pattern='^(none|layer|row)$')
     lan_access: bool = False
-    mtp_mode: str = Field(default='auto', pattern=r'^(auto|on|off)$')
+    mtp_mode: str = Field(default='auto', pattern=r'^(auto|on|off|draft-mtp|draft-dspark)$')
     spec_draft_n_max: int = Field(default=16, ge=1, le=64)
     spec_draft_p_min: float = Field(default=0.75, ge=0.0, le=1.0)
     mmproj_mode: str = Field(default='auto', pattern=r'^(auto|off)$')
@@ -881,6 +894,27 @@ def find_sibling_mmproj(model_path: Path) -> Optional[Dict[str, Any]]:
     return None
 
 
+def find_sibling_dspark(model_path: Path) -> Optional[Dict[str, Any]]:
+    """Locates a sibling dspark-*.gguf draft sidecar in the same directory as `model_path`."""
+    try:
+        parent = Path(model_path).resolve().parent
+        if not parent.is_dir():
+            return None
+        resolved = Path(model_path).resolve()
+        for cand in sorted(parent.glob('*.gguf')):
+            if cand.is_file() and cand.name.lower().startswith('dspark-') and cand.resolve() != resolved:
+                st = cand.stat()
+                return {
+                    'path': str(cand),
+                    'name': cand.name,
+                    'size_gb': round(st.st_size / 1e9, 2),
+                    'size_bytes': st.st_size,
+                }
+    except Exception:
+        pass
+    return None
+
+
 def get_gguf_metadata(model_path: Path) -> Dict[str, Any]:
     """
     Extracts architecture, native context_length, nextn_predict_layers (MTP), block_count,
@@ -900,6 +934,7 @@ def get_gguf_metadata(model_path: Path) -> Dict[str, Any]:
         'swa_layers': 0,
         'loop_count': 0,
         'sibling_mmproj': None,
+        'sibling_dspark': None,
     }
     try:
         p = Path(model_path).resolve()
@@ -911,6 +946,7 @@ def get_gguf_metadata(model_path: Path) -> Dict[str, Any]:
         if cached and cached[0] == mtime:
             res = dict(cached[1])
             res['sibling_mmproj'] = find_sibling_mmproj(p)
+            res['sibling_dspark'] = find_sibling_dspark(p)
             return res
 
         raw_kv: Dict[str, Any] = {}
@@ -1042,6 +1078,7 @@ def get_gguf_metadata(model_path: Path) -> Dict[str, Any]:
             meta['loop_count'] = loop_count
         _gguf_meta_cache[cache_key] = (mtime, dict(meta))
         meta['sibling_mmproj'] = find_sibling_mmproj(p)
+        meta['sibling_dspark'] = find_sibling_dspark(p)
         return meta
     except Exception:
         return default_meta
@@ -1060,7 +1097,8 @@ def models():
             if p.is_file():
                 st = p.stat()
                 is_mmproj = 'mmproj' in p.name.lower()
-                meta = get_gguf_metadata(p) if not is_mmproj else {}
+                is_dspark = p.name.lower().startswith('dspark-')
+                meta = get_gguf_metadata(p) if not (is_mmproj or is_dspark) else {}
                 found.append({
                     'format': 'gguf',
                     'path': str(p),
@@ -1070,6 +1108,7 @@ def models():
                     'size_bytes': st.st_size,
                     'modified': datetime.fromtimestamp(st.st_mtime).isoformat(timespec='minutes'),
                     'mmproj': is_mmproj,
+                    'dspark': is_dspark,
                     'architecture': meta.get('architecture', ''),
                     'context_length': meta.get('context_length', 0),
                     'nextn_predict_layers': meta.get('nextn_predict_layers', 0),
@@ -1083,6 +1122,7 @@ def models():
                     'swa_layers': meta.get('swa_layers', 0),
                     'loop_count': meta.get('loop_count', 0),
                     'sibling_mmproj': meta.get('sibling_mmproj'),
+                    'sibling_dspark': meta.get('sibling_dspark'),
                 })
             if len(found) >= 500:
                 break
@@ -1107,6 +1147,7 @@ def models():
                     'size_bytes': meta['size_bytes'],
                     'modified': datetime.fromtimestamp(st.st_mtime).isoformat(timespec='minutes'),
                     'mmproj': False,
+                    'dspark': False,
                     'architecture': meta['architecture'],
                     'context_length': meta['context_length'],
                     'quantization_bits': meta['quantization_bits'],
@@ -1121,6 +1162,7 @@ def models():
                     'swa_layers': 0,
                     'loop_count': 0,
                     'sibling_mmproj': None,
+                    'sibling_dspark': None,
                 })
     return {'models': found, 'directory': str(MODEL_DIR)}
 
@@ -1178,10 +1220,12 @@ def launch_backend_process(backend, path, params):
     orig_ctx = int(meta.get('context_length', 0) or 0)
     nextn_layers = int(meta.get('nextn_predict_layers', 0) or 0)
     sibling_mmproj = meta.get('sibling_mmproj')
+    sibling_dspark = meta.get('sibling_dspark')
 
     ctx_ext = getattr(params, 'context_extend', 'none') or 'none'
     rag_on = bool(getattr(params, 'rag_enabled', False))
     mtp_mode = getattr(params, 'mtp_mode', 'auto') or 'auto'
+    spec_mode = 'draft-mtp' if mtp_mode == 'on' else mtp_mode
     spec_draft_n_max = int(getattr(params, 'spec_draft_n_max', 16) or 16)
     spec_draft_p_min = float(getattr(params, 'spec_draft_p_min', 0.75) if getattr(params, 'spec_draft_p_min', None) is not None else 0.75)
     mmproj_mode = getattr(params, 'mmproj_mode', 'auto') or 'auto'
@@ -1189,21 +1233,30 @@ def launch_backend_process(backend, path, params):
     ext_flags = build_context_extension_flags(backend, ctx_ext, orig_ctx=orig_ctx)
     raw_custom_args = parse_and_sanitize_custom_flags(getattr(params, 'custom_flags', '') or '')
 
-    want_mtp = (mtp_mode == 'on') or (mtp_mode == 'auto' and nextn_layers > 0)
+    dspark_active = False
     mtp_active = False
     stripped_spec = False
-    if backend == 'llama.cpp' and want_mtp:
-        if parallel_slots > 1:
-            stripped_spec = True
-            append_log(f"[INFO] Auto-disabled draft-mtp because parallel={parallel_slots} > 1 (incompatible with multi-slot continuous batching)")
-        else:
-            mtp_active = True
+    if backend == 'llama.cpp':
+        has_dspark = bool(sibling_dspark and sibling_dspark.get('path'))
+        if spec_mode == 'draft-dspark' or (spec_mode == 'auto' and has_dspark):
+            if has_dspark:
+                dspark_active = True
+            else:
+                append_log("[WARN] draft-dspark requested but no sibling dspark-*.gguf found; skipping speculative decoding.")
+        elif spec_mode == 'draft-mtp' or (spec_mode == 'auto' and nextn_layers > 0):
+            if parallel_slots > 1:
+                stripped_spec = True
+                append_log(f"[INFO] Auto-disabled draft-mtp because parallel={parallel_slots} > 1 (incompatible with multi-slot continuous batching)")
+            else:
+                mtp_active = True
 
-    # Strip managed --spec-type / --mmproj from custom_flags so structured controls and current model sibling mmproj win cleanly
+    # Strip managed --spec-type / --spec-draft-model / --mmproj from custom_flags so structured controls win cleanly.
+    # For DSpark, preserve explicit --spec-draft-n-max / --spec-draft-p-min overrides in custom_flags.
     sanitized_custom = sanitize_managed_custom_flags(
         raw_custom_args,
         strip_spec=(backend == 'llama.cpp'),
         strip_mmproj=(backend == 'llama.cpp'),
+        preserve_draft_tuning=dspark_active,
     )
     custom_args, legacy_stripped = strip_incompatible_parallel_flags(sanitized_custom, parallel_slots)
     stripped_spec = stripped_spec or legacy_stripped
@@ -1343,7 +1396,13 @@ def launch_backend_process(backend, path, params):
         if orig_ctx > 0 and effective_ctx > orig_ctx and not any('--override-kv' in a for a in custom_args):
             if arch:
                 args.extend(['--override-kv', f'{arch}.context_length=int:{effective_ctx}'])
-        if mtp_active:
+        if dspark_active:
+            args.extend([
+                '--spec-type', 'draft-dspark',
+                '--spec-draft-model', str(sibling_dspark['path']),
+                '--spec-draft-ngl', str(params.layers),
+            ])
+        elif mtp_active:
             args.extend([
                 '--spec-type', 'draft-mtp',
                 '--spec-draft-n-max', str(spec_draft_n_max),
@@ -1460,6 +1519,9 @@ def launch_backend_process(backend, path, params):
         'lan_access': lan,
         'mtp_mode': mtp_mode,
         'mtp_active': mtp_active,
+        'dspark_active': dspark_active,
+        'dspark_path': sibling_dspark.get('path') if dspark_active else None,
+        'spec_type': 'draft-dspark' if dspark_active else ('draft-mtp' if mtp_active else 'none'),
         'spec_draft_n_max': spec_draft_n_max,
         'spec_draft_p_min': spec_draft_p_min,
         'mmproj_mode': mmproj_mode,

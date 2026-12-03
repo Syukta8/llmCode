@@ -495,6 +495,18 @@ def _find_sibling_mmproj(model_path: Path):
     return None
 
 
+def _find_sibling_dspark(model_path: Path):
+    """Return sibling dspark-*.gguf draft sidecar path in model_path's directory, or None."""
+    try:
+        resolved = model_path.resolve()
+        for cand in sorted(model_path.parent.glob('*.gguf')):
+            if cand.is_file() and cand.name.lower().startswith('dspark-') and cand.resolve() != resolved:
+                return cand
+    except Exception:
+        pass
+    return None
+
+
 def _has_cli_flag(raw_args, flag: str) -> bool:
     """Return True if flag or flag=... is already present in raw_args."""
     return any(a == flag or a.startswith(f'{flag}=') for a in raw_args)
@@ -574,7 +586,10 @@ def cmd_serve(args):
     if host not in ('127.0.0.1', 'localhost'):
         print(f"Notice: Binding server to '{host}' (LAN accessible).")
 
-    ggufs = [p for p in sorted(MODEL_DIR.rglob('*.gguf')) if 'mmproj' not in p.name.lower()]
+    ggufs = [
+        p for p in sorted(MODEL_DIR.rglob('*.gguf'))
+        if 'mmproj' not in p.name.lower() and not p.name.lower().startswith('dspark-')
+    ]
     model_file = None
     if args.model:
         for p in ggufs:
@@ -631,15 +646,38 @@ def cmd_serve(args):
         if sibling_mmproj:
             cmd += ['--mmproj', str(sibling_mmproj)]
 
+    spec_mode = getattr(args, 'spec_mode', 'auto') or 'auto'
+    has_manual_spec = any(
+        _has_cli_flag(raw_extra, f)
+        for f in ('--spec-type', '--spec-draft-model', '--model-draft', '-md')
+    )
+    if not has_manual_spec:
+        sibling_dspark = _find_sibling_dspark(model_file)
+        if spec_mode in ('auto', 'draft-dspark') and sibling_dspark:
+            cmd += [
+                '--spec-type', 'draft-dspark',
+                '--spec-draft-model', str(sibling_dspark),
+                '--spec-draft-ngl', str(args.layers),
+            ]
+        elif spec_mode == 'draft-dspark':
+            print("Warning: --spec-mode draft-dspark requested but no sibling dspark-*.gguf found.")
+        elif spec_mode == 'draft-mtp':
+            if parallel_slots > 1:
+                print(f"Notice: Auto-disabled draft-mtp because --parallel {parallel_slots} > 1.")
+            else:
+                cmd += ['--spec-type', 'draft-mtp']
+
     if raw_extra:
         if parallel_slots > 1:
             cleaned_extra = []
             i = 0
             while i < len(raw_extra):
                 if raw_extra[i] == '--spec-type':
-                    i += 2 if (i + 1 < len(raw_extra) and not raw_extra[i + 1].startswith('-')) else 1
-                    continue
-                if raw_extra[i].startswith('--spec-type='):
+                    nxt = raw_extra[i + 1] if (i + 1 < len(raw_extra) and not raw_extra[i + 1].startswith('-')) else ''
+                    if nxt != 'draft-dspark':
+                        i += 2 if nxt else 1
+                        continue
+                if raw_extra[i].startswith('--spec-type=') and raw_extra[i] != '--spec-type=draft-dspark':
                     i += 1
                     continue
                 cleaned_extra.append(raw_extra[i])
@@ -918,6 +956,7 @@ def main():
     p_serve.add_argument("--host", default="127.0.0.1", help="Host address to bind to (default: 127.0.0.1)")
     p_serve.add_argument("--alias", default="", help="Model alias")
     p_serve.add_argument("--mmproj-mode", default="auto", choices=["auto", "off"], help="Sibling mmproj auto-attachment")
+    p_serve.add_argument("--spec-mode", default="auto", choices=["auto", "draft-dspark", "draft-mtp", "off"], help="Speculative decoding mode (auto pairs sibling dspark-*.gguf)")
     p_serve.add_argument("--reasoning", default="on", choices=["on", "off"], help="Reasoning mode (--reasoning on|off)")
     p_serve.add_argument("--custom-flags", default="", help="Additional raw flags to pass")
     p_serve.set_defaults(func=cmd_serve)

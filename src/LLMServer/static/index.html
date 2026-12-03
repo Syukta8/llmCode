@@ -540,15 +540,16 @@
             </select>
           </div>
           <div class="field gguf-only-field">
-            <label>MTP Speculative Decoding <span id="mtpHeadBadge" class="badge">Auto</span></label>
+            <label>Speculative Decoding <span id="mtpHeadBadge" class="badge">Auto</span></label>
             <select id="mtpMode" onchange="updateVramAndMtpAdvisory()">
-              <option value="auto" selected>Auto (Enable if GGUF has MTP &amp; 1 Slot)</option>
-              <option value="on">Force ON (--spec-type draft-mtp)</option>
+              <option value="auto" selected>Auto (DSpark sidecar or MTP head)</option>
+              <option value="draft-dspark">Force DSpark (--spec-type draft-dspark)</option>
+              <option value="draft-mtp">Force MTP (--spec-type draft-mtp)</option>
               <option value="off">OFF (Standard Single-Token)</option>
             </select>
           </div>
           <div class="field gguf-only-field">
-            <label>MTP Draft Max / Confidence</label>
+            <label>MTP Draft Max / Confidence <span id="mtpDraftTuningNote" class="badge" style="display:none;">N/A for DSpark</span></label>
             <div style="display:flex; gap:6px;">
               <input id="specDraftNMax" type="number" min="1" max="64" step="1" value="16" title="--spec-draft-n-max (Default: 16)" style="flex:1;" oninput="updateVramAndMtpAdvisory()">
               <input id="specDraftPMin" type="number" min="0.0" max="1.0" step="0.05" value="0.75" title="--spec-draft-p-min (Default: 0.75)" style="flex:1;" oninput="updateVramAndMtpAdvisory()">
@@ -941,13 +942,14 @@ function renderModelDropdown() {
   const prev = sel.value;
   const isMlx = $('backendEngine') && $('backendEngine').value === 'mlx';
   sel.replaceChildren();
-  const filtered = (localModels || []).filter(m => !m.mmproj && (isMlx ? m.format === 'mlx' : m.format !== 'mlx'));
+  const filtered = (localModels || []).filter(m => !m.mmproj && !m.dspark && (isMlx ? m.format === 'mlx' : m.format !== 'mlx'));
   for (const m of filtered) {
     let o = document.createElement('option');
     o.value = m.path;
     let tags = [];
     if (m.format === 'mlx') tags.push('MLX');
     if (m.quantization_bits) tags.push(m.quantization_bits + '-bit');
+    if (m.sibling_dspark) tags.push('DSpark');
     if (m.nextn_predict_layers > 0) tags.push('MTP');
     if (m.sibling_mmproj) tags.push('Vision');
     if (m.context_length > 0) tags.push(Math.round(m.context_length / 1024) + 'K');
@@ -989,13 +991,14 @@ async function loadModels() {
       size.className = 'model-size';
       let metaLabel = m.size_gb + ' GB';
       if (m.quantization_bits) metaLabel += ` · ${m.quantization_bits}-bit`;
+      if (m.sibling_dspark) metaLabel += ' · DSpark';
       if (m.nextn_predict_layers > 0) metaLabel += ' · MTP';
       if (m.sibling_mmproj) metaLabel += ' · Vision';
       size.textContent = metaLabel;
       let btn = document.createElement('button');
       btn.className = 'subtle';
-      btn.textContent = m.mmproj ? 'Projector' : 'Select';
-      btn.disabled = m.mmproj;
+      btn.textContent = m.mmproj ? 'Projector' : (m.dspark ? 'DSpark Draft' : 'Select');
+      btn.disabled = m.mmproj || m.dspark;
       btn.onclick = () => {
         if (m.format === 'mlx' && $('mlxBackendOpt') && !$('mlxBackendOpt').disabled && $('backendEngine').value !== 'mlx') {
           $('backendEngine').value = 'mlx';
@@ -1032,7 +1035,19 @@ function sanitizeCustomFlagsInput() {
   const el = $('custom_flags');
   if (!el || !el.value) return;
   const tokens = el.value.trim().split(/\s+/).filter(Boolean);
-  const specOpts = new Set(['--spec-type', '--spec-draft-n-max', '--spec-draft-n-min', '--spec-draft-p-min', '--draft-p-min', '--draft-max', '--draft', '--mmproj']);
+  const m = getSelectedModelObj();
+  const mode = $('mtpMode') ? $('mtpMode').value : 'auto';
+  const dsparkActive = Boolean(m && m.sibling_dspark) && (mode === 'draft-dspark' || mode === 'auto');
+  const specOpts = new Set([
+    '--spec-type', '--spec-draft-model', '--model-draft', '-md',
+    '--spec-draft-ngl', '-ngld', '--gpu-layers-draft', '--n-gpu-layers-draft',
+    '--draft-p-min', '--draft-max', '--draft', '--mmproj',
+  ]);
+  if (!dsparkActive) {
+    specOpts.add('--spec-draft-n-max');
+    specOpts.add('--spec-draft-n-min');
+    specOpts.add('--spec-draft-p-min');
+  }
   const out = [];
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
@@ -1062,12 +1077,19 @@ function onModelSelectionChange() {
       const items = [];
       if (m.architecture) items.push(`<span class="badge">${m.architecture}</span>`);
       if (m.context_length > 0) items.push(`<span class="badge">Native ${Math.round(m.context_length / 1024)}K</span>`);
+      if (m.sibling_dspark) items.push(`<span class="badge" style="color:var(--emerald);">DSpark (${m.sibling_dspark.size_gb} GB)</span>`);
       if (m.nextn_predict_layers > 0) items.push(`<span class="badge" style="color:var(--emerald);">MTP (${m.nextn_predict_layers} head)</span>`);
       if (m.sibling_mmproj) items.push(`<span class="badge">mmproj (${m.sibling_mmproj.size_gb} GB)</span>`);
       badgesEl.innerHTML = items.join('');
     }
     if (mtpBadge) {
-      mtpBadge.textContent = m.nextn_predict_layers > 0 ? `MTP Ready (${m.nextn_predict_layers})` : 'No MTP Head';
+      if (m.sibling_dspark) {
+        mtpBadge.textContent = `${m.sibling_dspark.name} (${m.sibling_dspark.size_gb}G)`;
+      } else if (m.nextn_predict_layers > 0) {
+        mtpBadge.textContent = `MTP Ready (${m.nextn_predict_layers})`;
+      } else {
+        mtpBadge.textContent = 'None';
+      }
     }
     if (mmprojBadge) {
       mmprojBadge.textContent = m.sibling_mmproj ? `${m.sibling_mmproj.name} (${m.sibling_mmproj.size_gb}G)` : 'None';
@@ -1076,10 +1098,11 @@ function onModelSelectionChange() {
   updateVramAndMtpAdvisory();
 }
 
-function estimateSetupVramGb(m, totalCtx, kvPrecision, mtpActive, mmprojActive) {
-  if (!m) return { totalGb: 0, kvGb: 0, modelGb: 0, mmprojGb: 0 };
+function estimateSetupVramGb(m, totalCtx, kvPrecision, mtpActive, mmprojActive, dsparkActive = false) {
+  if (!m) return { totalGb: 0, kvGb: 0, modelGb: 0, mmprojGb: 0, dsparkGb: 0 };
   const modelGb = m.size_gb || 0;
   const mmprojGb = (mmprojActive && m.sibling_mmproj) ? (m.sibling_mmproj.size_gb || 0) : 0;
+  const dsparkGb = (dsparkActive && m.sibling_dspark) ? (m.sibling_dspark.size_gb || 0) : 0;
   const blocks = m.block_count || 48;
   const interval = m.full_attention_interval || 0;
   const fullLayers = (m.full_attention_layers > 0)
@@ -1097,9 +1120,9 @@ function estimateSetupVramGb(m, totalCtx, kvPrecision, mtpActive, mmprojActive) 
   const singleKvBytes = fullKvBytes + swaKvBytes;
   const kvMultiplier = mtpActive ? 2.0 : 1.0;
   const kvGb = (singleKvBytes * kvMultiplier) / 1e9;
-  const computeOverheadGb = mtpActive ? 2.2 : 1.4;
-  const totalGb = Math.round((modelGb + mmprojGb + kvGb + computeOverheadGb) * 10) / 10;
-  return { totalGb, kvGb: Math.round(kvGb * 10) / 10, modelGb, mmprojGb };
+  const computeOverheadGb = mtpActive ? 2.2 : (dsparkActive ? 1.6 : 1.4);
+  const totalGb = Math.round((modelGb + mmprojGb + dsparkGb + kvGb + computeOverheadGb) * 10) / 10;
+  return { totalGb, kvGb: Math.round(kvGb * 10) / 10, modelGb, mmprojGb, dsparkGb };
 }
 
 function updateVramAndMtpAdvisory() {
@@ -1141,11 +1164,18 @@ function updateVramAndMtpAdvisory() {
   const mtpMode = $('mtpMode') ? $('mtpMode').value : 'auto';
   const mmprojMode = $('mmprojMode') ? $('mmprojMode').value : 'auto';
 
+  const hasDspark = Boolean(m.sibling_dspark);
   const hasMtp = (m.nextn_predict_layers || 0) > 0;
-  const mtpActive = slots === 1 && (mtpMode === 'on' || (mtpMode === 'auto' && hasMtp));
+  const specMode = mtpMode === 'on' ? 'draft-mtp' : mtpMode;
+  const dsparkActive = hasDspark && (specMode === 'draft-dspark' || specMode === 'auto');
+  const mtpActive = !dsparkActive && slots === 1 && (specMode === 'draft-mtp' || (specMode === 'auto' && hasMtp));
   const mmprojActive = mmprojMode === 'auto' && Boolean(m.sibling_mmproj);
 
-  const est = estimateSetupVramGb(m, totalCtx, kvCache, mtpActive, mmprojActive);
+  if ($('specDraftNMax')) $('specDraftNMax').disabled = dsparkActive;
+  if ($('specDraftPMin')) $('specDraftPMin').disabled = dsparkActive;
+  if ($('mtpDraftTuningNote')) $('mtpDraftTuningNote').style.display = dsparkActive ? 'inline-block' : 'none';
+
+  const est = estimateSetupVramGb(m, totalCtx, kvCache, mtpActive, mmprojActive, dsparkActive);
   const vramMb = window.detectedGpuVramMb || 0;
   const vramGb = vramMb > 0 ? Math.round((vramMb / 1024) * 10) / 10 : 0;
   const gpuName = window.detectedGpuName || 'Detected GPU';
@@ -1165,7 +1195,7 @@ function updateVramAndMtpAdvisory() {
   }
   if (vramGb > 0 && est.totalGb > vramGb * 0.95) {
     warnings.push(
-      `<strong>VRAM Spillover Risk (${gpuName} ${vramGb} GB):</strong> Estimated footprint is <strong>~${est.totalGb} GB</strong> (Model: ${est.modelGb}G${est.mmprojGb ? ` + mmproj: ${est.mmprojGb}G` : ''} + ${mtpActive ? '2x MTP ' : ''}KV/Compute: ${(est.totalGb - est.modelGb - est.mmprojGb).toFixed(1)}G). Exceeding dedicated VRAM spills into shared PCIe RAM and severely throttles generation.`
+      `<strong>VRAM Spillover Risk (${gpuName} ${vramGb} GB):</strong> Estimated footprint is <strong>~${est.totalGb} GB</strong> (Model: ${est.modelGb}G${est.mmprojGb ? ` + mmproj: ${est.mmprojGb}G` : ''}${est.dsparkGb ? ` + DSpark: ${est.dsparkGb}G` : ''} + ${mtpActive ? '2x MTP ' : ''}KV/Compute: ${(est.totalGb - est.modelGb - est.mmprojGb - est.dsparkGb).toFixed(1)}G). Exceeding dedicated VRAM spills into shared PCIe RAM and severely throttles generation.`
     );
   }
 
@@ -1183,17 +1213,18 @@ function optimizeForVramAndMtp() {
   if ($('contextExtend')) $('contextExtend').value = 'none';
   if ($('parallel')) $('parallel').value = '1';
   if ($('kvCache')) $('kvCache').value = 'q4_0';
-  if ($('mtpMode')) $('mtpMode').value = (m && m.nextn_predict_layers > 0) ? 'auto' : 'off';
+  if ($('mtpMode')) $('mtpMode').value = (m && (m.sibling_dspark || m.nextn_predict_layers > 0)) ? 'auto' : 'off';
 
   let targetCtx = nativeCtx;
   const vramMb = window.detectedGpuVramMb || 0;
   const vramGb = vramMb > 0 ? (vramMb / 1024) : 0;
   if (m && vramGb > 0) {
-    const hasMtp = (m.nextn_predict_layers || 0) > 0;
+    const hasDspark = Boolean(m.sibling_dspark);
+    const hasMtp = !hasDspark && (m.nextn_predict_layers || 0) > 0;
     const mmprojActive = ($('mmprojMode') ? $('mmprojMode').value : 'auto') === 'auto' && Boolean(m.sibling_mmproj);
     const candidates = [nativeCtx, 524288, 262144, 131072, 65536, 32768, 16384, 8192].filter(c => c <= nativeCtx);
     for (const c of candidates) {
-      const est = estimateSetupVramGb(m, c, 'q4_0', hasMtp, mmprojActive);
+      const est = estimateSetupVramGb(m, c, 'q4_0', hasMtp, mmprojActive, hasDspark);
       if (est.totalGb <= vramGb * 0.94) {
         targetCtx = c;
         break;
@@ -1674,7 +1705,7 @@ async function init() {
       const hasOpt = Array.from($('chosenModel').options).some(o => o.value === s.last_model_path);
       if (hasOpt) $('chosenModel').value = s.last_model_path;
     }
-    if (s.last_mtp_mode && $('mtpMode')) $('mtpMode').value = s.last_mtp_mode;
+    if (s.last_mtp_mode && $('mtpMode')) $('mtpMode').value = s.last_mtp_mode === 'on' ? 'draft-mtp' : s.last_mtp_mode;
     if (s.last_spec_draft_n_max !== undefined && $('specDraftNMax')) $('specDraftNMax').value = s.last_spec_draft_n_max;
     if (s.last_spec_draft_p_min !== undefined && $('specDraftPMin')) $('specDraftPMin').value = s.last_spec_draft_p_min;
     if (s.last_mmproj_mode && $('mmprojMode')) $('mmprojMode').value = s.last_mmproj_mode;
