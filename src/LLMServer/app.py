@@ -1474,6 +1474,46 @@ def launch_backend_process(backend, path, params):
     return args
 
 
+def _sync_harness_configs_sync(
+    alias: str,
+    context: int,
+    backend: str = 'llama.cpp',
+    cfg: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Synchronously writes OpenCode, Claude, and Codex configs (global + isolated) on Deploy."""
+    cfg_now = cfg if cfg is not None else load_config()
+    selected = set(get_selected_agents(cfg_now))
+    agents = cfg_now.get('agents', {})
+    want_opencode = 'opencode' in selected or bool(agents.get('opencode_installed'))
+    want_claude = 'claude' in selected or bool(agents.get('claude_installed'))
+    want_codex = 'codex' in selected or bool(agents.get('codex_installed'))
+
+    proxy_port = PORT + PROXY_PORT_OFFSET
+    proxy_url = f'http://127.0.0.1:{proxy_port}'
+
+    if want_opencode:
+        oc_port = proxy_port if backend == 'mlx' else PORT
+        try:
+            write_opencode_config(None, alias, oc_port, context_limit=context)
+        except Exception as exc:
+            print(f'[harness-sync] OpenCode config sync failed: {exc}', flush=True)
+
+    if want_claude:
+        try:
+            write_claude_settings(HOME, proxy_url, alias, context=context, update_global=True)
+        except Exception as exc:
+            print(f'[harness-sync] Claude settings sync failed: {exc}', flush=True)
+
+    if want_codex:
+        codex_url = f'http://127.0.0.1:{PORT}' if backend == 'llama.cpp' else proxy_url
+        try:
+            write_codex_default_config(HOME, codex_url, alias, context=context, update_global=True)
+            if agents.get('codex'):
+                write_codex_shim(HOME, agents['codex'], key_file=API_KEY_FILE, venv_dir=ROOT / '.venv')
+        except Exception as exc:
+            print(f'[harness-sync] Codex config sync failed: {exc}', flush=True)
+
+
 def _sync_external_harnesses(
     alias: str,
     context: int,
@@ -1514,7 +1554,7 @@ def _sync_external_harnesses(
 
     if want_claude and proxy_url:
         try:
-            write_claude_settings(HOME, proxy_url, alias, context=context)
+            write_claude_settings(HOME, proxy_url, alias, context=context, update_global=True)
         except Exception as exc:
             print(f'[harness-sync] Claude settings sync failed: {exc}', flush=True)
 
@@ -1522,8 +1562,7 @@ def _sync_external_harnesses(
         codex_url = f'http://127.0.0.1:{PORT}' if backend == 'llama.cpp' else proxy_url
         if codex_url:
             try:
-                write_codex_profile(HOME, codex_url, alias, context=context)
-                write_codex_default_config(HOME, codex_url, alias, context=context)
+                write_codex_default_config(HOME, codex_url, alias, context=context, update_global=True)
                 if agents.get('codex'):
                     write_codex_shim(HOME, agents['codex'], key_file=API_KEY_FILE, venv_dir=ROOT / '.venv')
             except Exception as exc:
@@ -1571,9 +1610,7 @@ def start(params: Deploy):
             'last_custom_flags': ' '.join(sanitize_managed_custom_flags(parse_and_sanitize_custom_flags(params.custom_flags))),
         })
         cfg_now = load_config()
-        oc_port = PORT + PROXY_PORT_OFFSET if params.backend == 'mlx' else PORT
-        if 'opencode' in get_selected_agents(cfg_now) or cfg_now.get('agents', {}).get('opencode_installed'):
-            write_opencode_config(None, params.alias, oc_port, context_limit=params.context)
+        _sync_harness_configs_sync(params.alias, params.context, backend=params.backend, cfg=cfg_now)
         threading.Thread(
             target=_sync_external_harnesses,
             args=(params.alias, params.context, get_current_api_key(), params.backend, str(path) if params.backend == 'mlx' else None, params.lan_access),

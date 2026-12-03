@@ -657,6 +657,36 @@ def cleanup_agent_configs(home: Optional[Path] = None, venv_dir: Optional[Path] 
                 p.unlink(missing_ok=True)
                 cleaned.append(str(p))
 
+    # Strip llmCode-managed local proxy keys from global ~/.claude/settings.json without touching user keys
+    claude_cfg = base / '.claude' / 'settings.json'
+    if claude_cfg.is_file():
+        try:
+            data = json.loads(claude_cfg.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                changed = False
+                helper = data.get('apiKeyHelper')
+                if isinstance(helper, str) and 'api_key' in helper and 'llmcode' in helper.lower():
+                    data.pop('apiKeyHelper', None)
+                    changed = True
+                env = data.get('env')
+                if isinstance(env, dict):
+                    base_url = str(env.get('ANTHROPIC_BASE_URL') or '')
+                    if base_url.startswith('http://127.0.0.1:'):
+                        for k in claude_env('http://127.0.0.1:8080', '').keys():
+                            if k in env:
+                                env.pop(k, None)
+                                changed = True
+                        if not env:
+                            data.pop('env', None)
+                        if data.get('model') in ('llamacpp', 'koboldcpp', 'ollama', 'mlx'):
+                            data.pop('model', None)
+                            changed = True
+                if changed:
+                    claude_cfg.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+                    cleaned.append(str(claude_cfg))
+        except Exception:
+            pass
+
     codex_cfg = base / '.codex' / 'config.toml'
     if codex_cfg.is_file():
         try:

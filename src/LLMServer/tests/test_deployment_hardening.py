@@ -150,6 +150,49 @@ class TestDeploymentHardening(unittest.TestCase):
         with self.assertRaises(ValueError):
             setup_binaries._safe_extract_zip(zip_path, dest)
 
+    def test_deploy_sync_updates_global_and_isolated_claude_codex_without_bypass(self):
+        fake_home = self.root / 'deploy_home'
+        claude_dir = fake_home / '.claude'
+        claude_dir.mkdir(parents=True)
+        global_claude = claude_dir / 'settings.json'
+        global_claude.write_text(json.dumps({'theme': 'dark'}), encoding='utf-8')
+        oc_cfg = fake_home / '.config' / 'opencode' / 'opencode.jsonc'
+
+        cfg = {
+            'selected_agents': ['opencode', 'claude', 'codex'],
+            'agents': {
+                'opencode_installed': True,
+                'claude_installed': True,
+                'codex_installed': True,
+                'codex': 'codex',
+            },
+        }
+        with patch.object(server_app, 'HOME', fake_home), \
+             patch.object(server_app, 'GLOBAL_OPENCODE_CONFIG', oc_cfg):
+            server_app._sync_harness_configs_sync('llamacpp', 32768, backend='llama.cpp', cfg=cfg)
+
+        # Global Claude updated with endpoint/model/helper, preserves theme, no bypassPermissions
+        g_claude = json.loads(global_claude.read_text(encoding='utf-8'))
+        self.assertEqual(g_claude['theme'], 'dark')
+        self.assertEqual(g_claude['model'], 'llamacpp')
+        self.assertEqual(g_claude['env']['ANTHROPIC_BASE_URL'], f'http://127.0.0.1:{server_app.PORT + server_app.PROXY_PORT_OFFSET}')
+        self.assertNotIn('defaultMode', g_claude)
+        self.assertTrue((claude_dir / 'llmcode.settings.json').is_file())
+
+        # Global Codex updated with managed block, no approval_policy = "never"
+        g_codex = (fake_home / '.codex' / 'config.toml').read_text(encoding='utf-8')
+        self.assertIn('model = "llamacpp"', g_codex)
+        self.assertIn('model_context_window = 32768', g_codex)
+        self.assertNotIn('approval_policy', g_codex)
+        self.assertTrue((fake_home / '.codex' / 'llmcode.config.toml').is_file())
+
+        # Uninstall cleanup removes llmCode local proxy keys from global Claude & Codex while keeping user theme
+        cleanup_agent_configs(home=fake_home)
+        g_claude_after = json.loads(global_claude.read_text(encoding='utf-8'))
+        self.assertEqual(g_claude_after.get('theme'), 'dark')
+        self.assertNotIn('apiKeyHelper', g_claude_after)
+        self.assertNotIn('env', g_claude_after)
+
     def test_posix_stop_all_services_includes_mlx(self):
         called_patterns = []
 
