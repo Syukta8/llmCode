@@ -305,10 +305,6 @@ def write_claude_mcp_config(home: Path, mcp_servers: Optional[Dict[str, Dict[str
         }
         mcp_map[name] = entry
 
-    for name in DEFAULT_MCP_CATALOG:
-        if name not in selected and name in mcp_map:
-            mcp_map.pop(name, None)
-
     new_text = json.dumps(data, indent=2) + '\n'
     if new_text != original:
         if original:
