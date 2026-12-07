@@ -200,11 +200,12 @@ def sanitize_managed_custom_flags(
     custom_args: List[str],
     strip_spec: bool = True,
     strip_mmproj: bool = True,
+    strip_ple: bool = True,
     preserve_draft_tuning: bool = False,
 ) -> List[str]:
     """
-    Removes CLI flags managed by structured speculative (MTP/DSpark) and mmproj controls so legacy
-    `custom_flags` do not pass duplicate `--spec-type`, `--spec-draft-model`, or stale `--mmproj` paths.
+    Removes CLI flags managed by structured speculative (MTP/DSpark), mmproj, and PLE/lazy-mode
+    controls so legacy `custom_flags` do not pass duplicates or stale paths.
     When `preserve_draft_tuning=True` (used for DSpark), explicit `--spec-draft-n-max`, `--spec-draft-n-min`,
     and `--spec-draft-p-min` overrides in `custom_flags` are kept.
     """
@@ -230,6 +231,7 @@ def sanitize_managed_custom_flags(
             '--spec-draft-p-min',
         })
     mmproj_opts = {'--mmproj'}
+    ple_opts = {'--ple', '--shard', '--lazy-mode', '-lzm'}
     cleaned: List[str] = []
     i = 0
     while i < len(custom_args):
@@ -241,6 +243,12 @@ def sanitize_managed_custom_flags(
                 i += 1
             continue
         if strip_mmproj and (arg in mmproj_opts or any(arg.startswith(f'{o}=') for o in mmproj_opts)):
+            if '=' not in arg and i + 1 < len(custom_args) and not custom_args[i + 1].startswith('-'):
+                i += 2
+            else:
+                i += 1
+            continue
+        if strip_ple and (arg in ple_opts or any(arg.startswith(f'{o}=') for o in ple_opts)):
             if '=' not in arg and i + 1 < len(custom_args) and not custom_args[i + 1].startswith('-'):
                 i += 2
             else:
@@ -500,6 +508,8 @@ class Deploy(BaseModel):
     spec_draft_n_max: int = Field(default=16, ge=1, le=64)
     spec_draft_p_min: float = Field(default=0.75, ge=0.0, le=1.0)
     mmproj_mode: str = Field(default='auto', pattern=r'^(auto|off)$')
+    ple_mode: str = Field(default='auto', pattern=r'^(auto|off)$')
+    lazy_mode: str = Field(default='auto', pattern=r'^(auto|on|off)$')
     mlx_max_tokens: int = Field(default=4096, ge=1, le=1048576)
     mlx_draft_model: str = ''
     mlx_trust_remote_code: bool = False
@@ -552,6 +562,8 @@ class HarnessLaunch(BaseModel):
     spec_draft_n_max: int = Field(default=16, ge=1, le=64)
     spec_draft_p_min: float = Field(default=0.75, ge=0.0, le=1.0)
     mmproj_mode: str = Field(default='auto', pattern=r'^(auto|off)$')
+    ple_mode: str = Field(default='auto', pattern=r'^(auto|off)$')
+    lazy_mode: str = Field(default='auto', pattern=r'^(auto|on|off)$')
     mlx_max_tokens: int = Field(default=4096, ge=1, le=1048576)
     mlx_draft_model: str = ''
     mlx_trust_remote_code: bool = False
@@ -916,6 +928,39 @@ def find_sibling_dspark(model_path: Path) -> Optional[Dict[str, Any]]:
     return None
 
 
+def is_ple_sidecar_name(name: str) -> bool:
+    """Returns True if filename matches a standalone Engram/PLE sidecar (.gguf or .gguf_file)."""
+    low = name.lower()
+    if not (low.endswith('.gguf') or low.endswith('.gguf_file')):
+        return False
+    return 'engram' in low or low.startswith('ple-') or '-ple-' in low or '-ple.' in low
+
+
+def find_sibling_ple(model_path: Path) -> Optional[Dict[str, Any]]:
+    """Locates a sibling Engram/PLE sidecar (.gguf or .gguf_file) in the same directory as `model_path`."""
+    try:
+        parent = Path(model_path).resolve().parent
+        if not parent.is_dir():
+            return None
+        resolved = Path(model_path).resolve()
+        candidates = sorted(
+            list(parent.glob('*.gguf')) + list(parent.glob('*.gguf_file')),
+            key=lambda c: c.name.lower(),
+        )
+        for cand in candidates:
+            if cand.is_file() and is_ple_sidecar_name(cand.name) and cand.resolve() != resolved:
+                st = cand.stat()
+                return {
+                    'path': str(cand),
+                    'name': cand.name,
+                    'size_gb': round(st.st_size / 1e9, 2),
+                    'size_bytes': st.st_size,
+                }
+    except Exception:
+        pass
+    return None
+
+
 def get_gguf_metadata(model_path: Path) -> Dict[str, Any]:
     """
     Extracts architecture, native context_length, nextn_predict_layers (MTP), block_count,
@@ -936,6 +981,7 @@ def get_gguf_metadata(model_path: Path) -> Dict[str, Any]:
         'loop_count': 0,
         'sibling_mmproj': None,
         'sibling_dspark': None,
+        'sibling_ple': None,
     }
     try:
         p = Path(model_path).resolve()
@@ -948,6 +994,7 @@ def get_gguf_metadata(model_path: Path) -> Dict[str, Any]:
             res = dict(cached[1])
             res['sibling_mmproj'] = find_sibling_mmproj(p)
             res['sibling_dspark'] = find_sibling_dspark(p)
+            res['sibling_ple'] = find_sibling_ple(p)
             return res
 
         raw_kv: Dict[str, Any] = {}
@@ -1080,6 +1127,7 @@ def get_gguf_metadata(model_path: Path) -> Dict[str, Any]:
         _gguf_meta_cache[cache_key] = (mtime, dict(meta))
         meta['sibling_mmproj'] = find_sibling_mmproj(p)
         meta['sibling_dspark'] = find_sibling_dspark(p)
+        meta['sibling_ple'] = find_sibling_ple(p)
         return meta
     except Exception:
         return default_meta
@@ -1099,7 +1147,8 @@ def models():
                 st = p.stat()
                 is_mmproj = 'mmproj' in p.name.lower()
                 is_dspark = p.name.lower().startswith('dspark-')
-                meta = get_gguf_metadata(p) if not (is_mmproj or is_dspark) else {}
+                is_ple = is_ple_sidecar_name(p.name)
+                meta = get_gguf_metadata(p) if not (is_mmproj or is_dspark or is_ple) else {}
                 found.append({
                     'format': 'gguf',
                     'path': str(p),
@@ -1110,6 +1159,7 @@ def models():
                     'modified': datetime.fromtimestamp(st.st_mtime).isoformat(timespec='minutes'),
                     'mmproj': is_mmproj,
                     'dspark': is_dspark,
+                    'ple': is_ple,
                     'architecture': meta.get('architecture', ''),
                     'context_length': meta.get('context_length', 0),
                     'nextn_predict_layers': meta.get('nextn_predict_layers', 0),
@@ -1124,6 +1174,7 @@ def models():
                     'loop_count': meta.get('loop_count', 0),
                     'sibling_mmproj': meta.get('sibling_mmproj'),
                     'sibling_dspark': meta.get('sibling_dspark'),
+                    'sibling_ple': meta.get('sibling_ple'),
                 })
             if len(found) >= 500:
                 break
@@ -1222,6 +1273,7 @@ def launch_backend_process(backend, path, params):
     nextn_layers = int(meta.get('nextn_predict_layers', 0) or 0)
     sibling_mmproj = meta.get('sibling_mmproj')
     sibling_dspark = meta.get('sibling_dspark')
+    sibling_ple = meta.get('sibling_ple')
 
     ctx_ext = getattr(params, 'context_extend', 'none') or 'none'
     rag_on = bool(getattr(params, 'rag_enabled', False))
@@ -1230,6 +1282,8 @@ def launch_backend_process(backend, path, params):
     spec_draft_n_max = int(getattr(params, 'spec_draft_n_max', 16) or 16)
     spec_draft_p_min = float(getattr(params, 'spec_draft_p_min', 0.75) if getattr(params, 'spec_draft_p_min', None) is not None else 0.75)
     mmproj_mode = getattr(params, 'mmproj_mode', 'auto') or 'auto'
+    ple_mode = getattr(params, 'ple_mode', 'auto') or 'auto'
+    lazy_mode = getattr(params, 'lazy_mode', 'auto') or 'auto'
 
     ext_flags = build_context_extension_flags(backend, ctx_ext, orig_ctx=orig_ctx)
     raw_custom_args = parse_and_sanitize_custom_flags(getattr(params, 'custom_flags', '') or '')
@@ -1251,12 +1305,13 @@ def launch_backend_process(backend, path, params):
             else:
                 mtp_active = True
 
-    # Strip managed --spec-type / --spec-draft-model / --mmproj from custom_flags so structured controls win cleanly.
+    # Strip managed --spec-type / --spec-draft-model / --mmproj / --ple / --lazy-mode from custom_flags.
     # For DSpark, preserve explicit --spec-draft-n-max / --spec-draft-p-min overrides in custom_flags.
     sanitized_custom = sanitize_managed_custom_flags(
         raw_custom_args,
         strip_spec=(backend == 'llama.cpp'),
         strip_mmproj=(backend == 'llama.cpp'),
+        strip_ple=(backend == 'llama.cpp'),
         preserve_draft_tuning=dspark_active,
     )
     custom_args, legacy_stripped = strip_incompatible_parallel_flags(sanitized_custom, parallel_slots)
@@ -1416,6 +1471,14 @@ def launch_backend_process(backend, path, params):
                 )
         if mmproj_mode == 'auto' and sibling_mmproj and sibling_mmproj.get('path'):
             args.extend(['--mmproj', str(sibling_mmproj['path'])])
+        ple_active = bool(ple_mode == 'auto' and sibling_ple and sibling_ple.get('path'))
+        if ple_active and (not supported or '--ple' in supported):
+            args.extend(['--ple', str(sibling_ple['path'])])
+        if not supported or '--lazy-mode' in supported:
+            args.extend(['--lazy-mode', lazy_mode])
+        if lazy_mode in ('auto', 'on') and not any('per_layer_token_embd' in a for a in custom_args):
+            if not supported or '-ot' in supported or '--override-tensor' in supported:
+                args.extend(['-ot', 'per_layer_token_embd=CPU'])
         args.extend(custom_args)
 
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -1527,6 +1590,10 @@ def launch_backend_process(backend, path, params):
         'spec_draft_p_min': spec_draft_p_min,
         'mmproj_mode': mmproj_mode,
         'mmproj_path': sibling_mmproj.get('path') if (mmproj_mode == 'auto' and sibling_mmproj) else None,
+        'ple_mode': ple_mode,
+        'ple_active': bool(ple_mode == 'auto' and sibling_ple and sibling_ple.get('path')),
+        'ple_path': sibling_ple.get('path') if (ple_mode == 'auto' and sibling_ple) else None,
+        'lazy_mode': lazy_mode,
         'mlx_max_tokens': int(getattr(params, 'mlx_max_tokens', 4096) or 4096),
         'mlx_draft_model': (getattr(params, 'mlx_draft_model', '') or '').strip(),
         'mlx_trust_remote_code': bool(getattr(params, 'mlx_trust_remote_code', False)),
@@ -1667,6 +1734,8 @@ def start(params: Deploy):
             'last_spec_draft_n_max': params.spec_draft_n_max,
             'last_spec_draft_p_min': params.spec_draft_p_min,
             'last_mmproj_mode': params.mmproj_mode,
+            'last_ple_mode': params.ple_mode,
+            'last_lazy_mode': params.lazy_mode,
             'last_mlx_max_tokens': params.mlx_max_tokens,
             'last_mlx_draft_model': params.mlx_draft_model,
             'last_mlx_trust_remote_code': params.mlx_trust_remote_code,
@@ -2138,6 +2207,8 @@ def launch_harness_by_id(harness_id: str, params: HarnessLaunch) -> Dict[str, An
         'last_spec_draft_n_max': params.spec_draft_n_max,
         'last_spec_draft_p_min': params.spec_draft_p_min,
         'last_mmproj_mode': params.mmproj_mode,
+        'last_ple_mode': params.ple_mode,
+        'last_lazy_mode': params.lazy_mode,
         'last_custom_flags': ' '.join(sanitize_managed_custom_flags(parse_and_sanitize_custom_flags(params.custom_flags))),
         'last_project_dir': str(project),
     })

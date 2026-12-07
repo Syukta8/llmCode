@@ -512,6 +512,30 @@ def _find_sibling_dspark(model_path: Path):
     return None
 
 
+def _is_ple_sidecar_name(name: str) -> bool:
+    """Return True if filename matches a standalone Engram/PLE sidecar (.gguf or .gguf_file)."""
+    low = name.lower()
+    if not (low.endswith('.gguf') or low.endswith('.gguf_file')):
+        return False
+    return 'engram' in low or low.startswith('ple-') or '-ple-' in low or '-ple.' in low
+
+
+def _find_sibling_ple(model_path: Path):
+    """Return sibling Engram/PLE sidecar (.gguf or .gguf_file) in model_path's directory, or None."""
+    try:
+        resolved = model_path.resolve()
+        candidates = sorted(
+            list(model_path.parent.glob('*.gguf')) + list(model_path.parent.glob('*.gguf_file')),
+            key=lambda c: c.name.lower(),
+        )
+        for cand in candidates:
+            if cand.is_file() and _is_ple_sidecar_name(cand.name) and cand.resolve() != resolved:
+                return cand
+    except Exception:
+        pass
+    return None
+
+
 def _has_cli_flag(raw_args, flag: str) -> bool:
     """Return True if flag or flag=... is already present in raw_args."""
     return any(a == flag or a.startswith(f'{flag}=') for a in raw_args)
@@ -593,7 +617,9 @@ def cmd_serve(args):
 
     ggufs = [
         p for p in sorted(MODEL_DIR.rglob('*.gguf'))
-        if 'mmproj' not in p.name.lower() and not p.name.lower().startswith('dspark-')
+        if 'mmproj' not in p.name.lower()
+        and not p.name.lower().startswith('dspark-')
+        and not _is_ple_sidecar_name(p.name)
     ]
     model_file = None
     if args.model:
@@ -650,6 +676,18 @@ def cmd_serve(args):
         sibling_mmproj = _find_sibling_mmproj(model_file)
         if sibling_mmproj:
             cmd += ['--mmproj', str(sibling_mmproj)]
+
+    ple_mode = getattr(args, 'ple_mode', 'auto') or 'auto'
+    if ple_mode == 'auto' and not _has_cli_flag(raw_extra, '--ple') and not _has_cli_flag(raw_extra, '--shard'):
+        sibling_ple = _find_sibling_ple(model_file)
+        if sibling_ple:
+            cmd += ['--ple', str(sibling_ple)]
+
+    lazy_mode = getattr(args, 'lazy_mode', 'auto') or 'auto'
+    if not _has_cli_flag(raw_extra, '--lazy-mode') and not _has_cli_flag(raw_extra, '-lzm'):
+        cmd += ['--lazy-mode', lazy_mode]
+    if lazy_mode in ('auto', 'on') and not any('per_layer_token_embd' in a for a in raw_extra):
+        cmd += ['-ot', 'per_layer_token_embd=CPU']
 
     spec_mode = getattr(args, 'spec_mode', 'auto') or 'auto'
     has_manual_spec = any(
@@ -963,6 +1001,8 @@ def main():
     p_serve.add_argument("--host", default="127.0.0.1", help="Host address to bind to (default: 127.0.0.1)")
     p_serve.add_argument("--alias", default="", help="Model alias")
     p_serve.add_argument("--mmproj-mode", default="auto", choices=["auto", "off"], help="Sibling mmproj auto-attachment")
+    p_serve.add_argument("--ple-mode", default="auto", choices=["auto", "off"], help="Sibling Engram/PLE sidecar auto-attachment (--ple)")
+    p_serve.add_argument("--lazy-mode", default="auto", choices=["auto", "on", "off"], help="PLE lazy disk-streaming mode (--lazy-mode)")
     p_serve.add_argument("--spec-mode", default="auto", choices=["auto", "draft-dspark", "draft-mtp", "off"], help="Speculative decoding mode (auto pairs sibling dspark-*.gguf)")
     p_serve.add_argument("--reasoning", default="on", choices=["on", "off"], help="Reasoning mode (--reasoning on|off)")
     p_serve.add_argument("--custom-flags", default="", help="Additional raw flags to pass")

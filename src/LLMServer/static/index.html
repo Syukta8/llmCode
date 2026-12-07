@@ -562,6 +562,21 @@
               <option value="off">OFF (Text-only saves ~1-2 GB VRAM)</option>
             </select>
           </div>
+          <div class="field gguf-only-field">
+            <label>Engram / PLE Sidecar (--ple) <span id="pleBadge" class="badge">Auto</span></label>
+            <select id="pleMode" onchange="updateVramAndMtpAdvisory()">
+              <option value="auto" selected>Auto (Pair sibling engram/ple file)</option>
+              <option value="off">OFF (Do not attach standalone --ple)</option>
+            </select>
+          </div>
+          <div class="field gguf-only-field">
+            <label>PLE Lazy Loading (--lazy-mode)</label>
+            <select id="lazyMode" onchange="updateVramAndMtpAdvisory()">
+              <option value="auto" selected>Auto (Stream >4 GiB from SSD + CPU offload)</option>
+              <option value="on">ON (Stream PLE from disk + CPU offload)</option>
+              <option value="off">OFF (Keep PLE resident in RAM)</option>
+            </select>
+          </div>
         </div>
       </div>
     </details>
@@ -942,7 +957,7 @@ function renderModelDropdown() {
   const prev = sel.value;
   const isMlx = $('backendEngine') && $('backendEngine').value === 'mlx';
   sel.replaceChildren();
-  const filtered = (localModels || []).filter(m => !m.mmproj && !m.dspark && (isMlx ? m.format === 'mlx' : m.format !== 'mlx'));
+  const filtered = (localModels || []).filter(m => !m.mmproj && !m.dspark && !m.ple && (isMlx ? m.format === 'mlx' : m.format !== 'mlx'));
   for (const m of filtered) {
     let o = document.createElement('option');
     o.value = m.path;
@@ -952,6 +967,7 @@ function renderModelDropdown() {
     if (m.sibling_dspark) tags.push('DSpark');
     if (m.nextn_predict_layers > 0) tags.push('MTP');
     if (m.sibling_mmproj) tags.push('Vision');
+    if (m.sibling_ple) tags.push('Engram');
     if (m.context_length > 0) tags.push(Math.round(m.context_length / 1024) + 'K');
     o.textContent = tags.length ? `${m.relative} [${tags.join(' · ')}]` : m.relative;
     sel.append(o);
@@ -1080,7 +1096,12 @@ function onModelSelectionChange() {
       if (m.sibling_dspark) items.push(`<span class="badge" style="color:var(--emerald);">DSpark (${m.sibling_dspark.size_gb} GB)</span>`);
       if (m.nextn_predict_layers > 0) items.push(`<span class="badge" style="color:var(--emerald);">MTP (${m.nextn_predict_layers} head)</span>`);
       if (m.sibling_mmproj) items.push(`<span class="badge">mmproj (${m.sibling_mmproj.size_gb} GB)</span>`);
+      if (m.sibling_ple) items.push(`<span class="badge" style="color:var(--sky, #38bdf8);">Engram (${m.sibling_ple.size_gb} GB · CPU/Disk)</span>`);
       badgesEl.innerHTML = items.join('');
+    }
+    const pleBadge = $('pleBadge');
+    if (pleBadge) {
+      pleBadge.textContent = m.sibling_ple ? `${m.sibling_ple.name} (${m.sibling_ple.size_gb}G)` : 'None';
     }
     if (mtpBadge) {
       if (m.sibling_dspark) {
@@ -1407,6 +1428,8 @@ function getDeployPayload() {
     spec_draft_n_max: +($('specDraftNMax') ? $('specDraftNMax').value : 16) || 16,
     spec_draft_p_min: parseFloat($('specDraftPMin') ? $('specDraftPMin').value : '0.75') || 0.75,
     mmproj_mode: $('mmprojMode') ? $('mmprojMode').value : 'auto',
+    ple_mode: $('pleMode') ? $('pleMode').value : 'auto',
+    lazy_mode: $('lazyMode') ? $('lazyMode').value : 'auto',
     mlx_max_tokens: +($('mlxMaxTokens') ? $('mlxMaxTokens').value : 4096) || 4096,
     mlx_draft_model: $('mlxDraftModel') ? $('mlxDraftModel').value.trim() : '',
     mlx_trust_remote_code: $('mlxTrustRemoteCode') ? $('mlxTrustRemoteCode').value === 'true' : false,
@@ -1709,6 +1732,8 @@ async function init() {
     if (s.last_spec_draft_n_max !== undefined && $('specDraftNMax')) $('specDraftNMax').value = s.last_spec_draft_n_max;
     if (s.last_spec_draft_p_min !== undefined && $('specDraftPMin')) $('specDraftPMin').value = s.last_spec_draft_p_min;
     if (s.last_mmproj_mode && $('mmprojMode')) $('mmprojMode').value = s.last_mmproj_mode;
+    if (s.last_ple_mode && $('pleMode')) $('pleMode').value = s.last_ple_mode;
+    if (s.last_lazy_mode && $('lazyMode')) $('lazyMode').value = s.last_lazy_mode;
     if (s.last_mlx_max_tokens !== undefined && $('mlxMaxTokens')) $('mlxMaxTokens').value = s.last_mlx_max_tokens;
     if (s.last_mlx_draft_model !== undefined && $('mlxDraftModel')) $('mlxDraftModel').value = s.last_mlx_draft_model;
     if (s.last_mlx_trust_remote_code !== undefined && $('mlxTrustRemoteCode')) $('mlxTrustRemoteCode').value = s.last_mlx_trust_remote_code ? 'true' : 'false';
