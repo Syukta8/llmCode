@@ -2136,34 +2136,57 @@ def install_mlx_lm(upgrade: bool = False) -> bool:
 # ==============================================================================
 # Full Uninstaller (--uninstall)
 # ==============================================================================
-def uninstall_all(repo_root: Optional[Path] = None, non_interactive: bool = False) -> bool:
+def uninstall_all(
+    repo_root: Optional[Path] = None,
+    non_interactive: bool = False,
+    remove_models: bool = False,
+) -> bool:
     """
-    Completely uninstalls llmCode artifacts:
+    Uninstalls llmCode artifacts:
     - Stops all running llm-dash and backend engine processes
     - Deletes src/LLMServer/.venv
     - Deletes src/llama.cpp, src/koboldcpp, src/ollama
     - Deletes downloaded binaries in bin/ (preserving bin/llmCode.desktop.in and bin/llmCode.svg)
-    - Deletes all downloaded GGUF models in models/
     - Deletes config/ and logs/
+    - Optionally deletes all downloaded models in models/ (when chosen interactively or remove_models=True)
     """
     root = repo_root or REPO_ROOT
-    print("\n=== llmCode Complete Uninstaller (--uninstall) ===")
+    print("\n=== llmCode Uninstaller (--uninstall) ===")
     print("This will permanently remove:")
     print(f"  - Virtualenv & CLI agents : {root / 'src' / 'LLMServer' / '.venv'}")
     print(f"  - Engine sources & builds : {root / 'src' / 'llama.cpp'}, koboldcpp, ollama")
     print(f"  - Prebuilt binaries/venvs : {root / 'bin' / '*'} (including bin/macos/mlx-venv)")
-    print(f"  - All downloaded models   : {root / 'models'} (GGUF & MLX)")
     print(f"  - Config & Logs           : {root / 'config'}, {root / 'logs'}")
+    print(f"  - Downloaded models (opt) : {root / 'models'} (GGUF & MLX)")
 
-    ans = _prompt_choice(
-        "\nConfirm complete uninstall of all llmCode components and models? (y/n)",
-        ['y', 'yes', 'n', 'no'],
-        default='n',
-        non_interactive=non_interactive,
-    )
-    if ans not in ('y', 'yes') and not non_interactive:
-        print("Uninstall cancelled.")
-        return False
+    if non_interactive:
+        delete_models = bool(remove_models)
+    elif remove_models:
+        ans = _prompt_choice(
+            "\nConfirm FULL uninstall of all llmCode components AND models/? (y/n)",
+            ['y', 'yes', 'n', 'no'],
+            default='n',
+            non_interactive=False,
+        )
+        if ans not in ('y', 'yes'):
+            print("Uninstall cancelled.")
+            return False
+        delete_models = True
+    else:
+        print("\nUninstall options:")
+        print("  [1] Standard uninstall (keep models/)")
+        print("  [2] Full uninstall (remove everything including models/)")
+        print("  [n] Cancel")
+        ans = _prompt_choice(
+            "\nSelect uninstall option (1/2/n)",
+            ['1', '2', 'n', 'no'],
+            default='n',
+            non_interactive=False,
+        )
+        if ans in ('n', 'no'):
+            print("Uninstall cancelled.")
+            return False
+        delete_models = (ans == '2')
 
     if root == REPO_ROOT:
         stop_all_services()
@@ -2187,8 +2210,10 @@ def uninstall_all(repo_root: Optional[Path] = None, non_interactive: bool = Fals
         root / 'bin' / 'ollama_dist',
         root / 'config',
         root / 'logs',
-        root / 'models',
     ]
+    if delete_models:
+        dirs_to_remove.append(root / 'models')
+
     for d in dirs_to_remove:
         if d.exists():
             print(f"Removing {d} ...")
@@ -2208,13 +2233,16 @@ def uninstall_all(repo_root: Optional[Path] = None, non_interactive: bool = Fals
     for empty_d in (root / 'models', root / 'config', root / 'logs'):
         empty_d.mkdir(parents=True, exist_ok=True)
 
-    print("llmCode completely uninstalled.")
+    if delete_models:
+        print("llmCode completely uninstalled (including models/).")
+    else:
+        print("llmCode uninstalled (models/ preserved).")
     return True
 
 
-def main(non_interactive: bool = False, uninstall: bool = False):
+def main(non_interactive: bool = False, uninstall: bool = False, remove_models: bool = False):
     if uninstall:
-        uninstall_all(non_interactive=non_interactive)
+        uninstall_all(non_interactive=non_interactive, remove_models=remove_models)
         return
 
     # 1. Scan hardware and available packages upfront and write config/hardware.json
@@ -2353,4 +2381,5 @@ def main(non_interactive: bool = False, uninstall: bool = False):
 if __name__ == '__main__':
     non_int = '--non-interactive' in sys.argv or '-y' in sys.argv
     uninst = '--uninstall' in sys.argv
-    sys.exit(0 if main(non_interactive=non_int, uninstall=uninst) is not False else 1)
+    rm_models = '--full' in sys.argv or '--remove-models' in sys.argv
+    sys.exit(0 if main(non_interactive=non_int, uninstall=uninst, remove_models=rm_models) is not False else 1)

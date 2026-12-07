@@ -3,7 +3,8 @@
 # llmCode - Unified Installer, Hardware Scanner & Uninstaller (Linux & macOS)
 # Supports:
 #   ./setup.sh              -> Full interactive setup (hardware.json, engines, venv agents)
-#   ./setup.sh --uninstall  -> Complete uninstall of venv, engines, binaries, models, configs
+#   ./setup.sh --uninstall         -> Uninstall venv, engines, binaries, configs (prompts for models)
+#   ./setup.sh --uninstall --full  -> Complete uninstall including downloaded models/
 # ==============================================================================
 set -euo pipefail
 

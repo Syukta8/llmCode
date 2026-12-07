@@ -117,7 +117,11 @@ def cmd_setup(args):
     """Setup Python environment, compile/download backend binaries, install CLI agents, and sync config.json."""
     if getattr(args, 'uninstall', False):
         from src.build.setup_binaries import uninstall_all
-        return 0 if uninstall_all(non_interactive=getattr(args, 'non_interactive', False)) else 1
+        rm_models = getattr(args, 'full', False) or getattr(args, 'remove_models', False)
+        return 0 if uninstall_all(
+            non_interactive=getattr(args, 'non_interactive', False),
+            remove_models=rm_models,
+        ) else 1
 
     print(f"=== llmCode Setup ({sys.platform}) ===")
     server_dir = REPO_ROOT / 'src' / 'LLMServer'
@@ -915,7 +919,9 @@ def main():
     # setup
     p_setup = subparsers.add_parser("setup", help="Set up environment, backend engines, and CLI agents")
     p_setup.add_argument("-y", "--non-interactive", action="store_true", help="Run setup with default choices without prompting")
-    p_setup.add_argument("--uninstall", action="store_true", help="Completely uninstall all llmCode components, binaries, venv, configs, and models")
+    p_setup.add_argument("--uninstall", action="store_true", help="Uninstall llmCode components, binaries, venv, and configs (prompts before removing models/)")
+    p_setup.add_argument("--full", action="store_true", help="Full setup, or with --uninstall also remove downloaded models/")
+    p_setup.add_argument("--remove-models", action="store_true", help="With --uninstall, also remove downloaded models/")
     p_setup.set_defaults(func=cmd_setup)
 
     # check-update

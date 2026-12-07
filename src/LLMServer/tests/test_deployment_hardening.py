@@ -210,6 +210,65 @@ class TestDeploymentHardening(unittest.TestCase):
             proc_mod.stop_all_services()
             self.assertTrue(any('mlx_lm' in p for p in called_patterns))
 
+    def _seed_fake_repo(self, name: str) -> Path:
+        repo = self.root / name
+        (repo / 'src' / 'LLMServer' / '.venv').mkdir(parents=True)
+        (repo / 'config').mkdir(parents=True)
+        (repo / 'config' / 'config.json').write_text('{}', encoding='utf-8')
+        (repo / 'logs').mkdir(parents=True)
+        (repo / 'models').mkdir(parents=True)
+        (repo / 'models' / 'demo.gguf').write_bytes(b'gguf')
+        (repo / 'bin' / 'windows').mkdir(parents=True)
+        (repo / 'bin' / 'llmCode.svg').write_text('<svg/>', encoding='utf-8')
+        return repo
+
+    def test_uninstall_all_model_preservation_and_full_modes(self):
+        from src.build import setup_binaries
+
+        # 1. Interactive choice '1': uninstalls components, preserves models/
+        repo1 = self._seed_fake_repo('repo1')
+        with patch('src.common.harness_config.cleanup_agent_configs'), \
+             patch.object(setup_binaries, '_prompt_choice', return_value='1'):
+            self.assertTrue(setup_binaries.uninstall_all(repo_root=repo1))
+        self.assertFalse((repo1 / 'src' / 'LLMServer' / '.venv').exists())
+        self.assertFalse((repo1 / 'config' / 'config.json').exists())
+        self.assertTrue((repo1 / 'bin' / 'llmCode.svg').is_file())
+        self.assertTrue((repo1 / 'models' / 'demo.gguf').is_file())
+
+        # 2. Interactive choice '2': full uninstall, removes models/
+        repo2 = self._seed_fake_repo('repo2')
+        with patch('src.common.harness_config.cleanup_agent_configs'), \
+             patch.object(setup_binaries, '_prompt_choice', return_value='2'):
+            self.assertTrue(setup_binaries.uninstall_all(repo_root=repo2))
+        self.assertFalse((repo2 / 'models' / 'demo.gguf').exists())
+        self.assertTrue((repo2 / 'models').is_dir())
+
+        # 3. Interactive choice 'n': cancels without deleting anything
+        repo3 = self._seed_fake_repo('repo3')
+        with patch('src.common.harness_config.cleanup_agent_configs'), \
+             patch.object(setup_binaries, '_prompt_choice', return_value='n'):
+            self.assertFalse(setup_binaries.uninstall_all(repo_root=repo3))
+        self.assertTrue((repo3 / 'src' / 'LLMServer' / '.venv').is_dir())
+        self.assertTrue((repo3 / 'models' / 'demo.gguf').is_file())
+
+        # 4. Non-interactive defaults to preserving models unless remove_models=True
+        repo4 = self._seed_fake_repo('repo4')
+        with patch('src.common.harness_config.cleanup_agent_configs'):
+            self.assertTrue(setup_binaries.uninstall_all(repo_root=repo4, non_interactive=True))
+        self.assertTrue((repo4 / 'models' / 'demo.gguf').is_file())
+
+        repo5 = self._seed_fake_repo('repo5')
+        with patch('src.common.harness_config.cleanup_agent_configs'):
+            self.assertTrue(setup_binaries.uninstall_all(repo_root=repo5, non_interactive=True, remove_models=True))
+        self.assertFalse((repo5 / 'models' / 'demo.gguf').exists())
+
+        # 5. Interactive remove_models=True (--full) still confirms y/n
+        repo6 = self._seed_fake_repo('repo6')
+        with patch('src.common.harness_config.cleanup_agent_configs'), \
+             patch.object(setup_binaries, '_prompt_choice', return_value='n'):
+            self.assertFalse(setup_binaries.uninstall_all(repo_root=repo6, remove_models=True))
+        self.assertTrue((repo6 / 'models' / 'demo.gguf').is_file())
+
 
 if __name__ == '__main__':
     unittest.main()
