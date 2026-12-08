@@ -96,9 +96,14 @@ def build_launch_command(
     restore: bool = False,
     session_id: str = '',
     key_file: Path = API_KEY_FILE,
-    settings_file: Optional[Path] = None,
 ) -> str:
-    """Returns the full terminal command (env prefix + CLI) for Claude Code or Codex."""
+    """
+    Returns the full terminal command (env prefix + CLI) for Claude Code or Codex.
+
+    Why no `--settings`/`--profile`: contract C3 merges llmCode's endpoint/model keys directly into the
+    user's real global configs at deploy time and reverts them on stop, so the CLIs must run with their
+    plain defaults — isolated settings files and profiles are legacy artifacts removed by cleanup.
+    """
     session_id = session_id.strip()
     if session_id and not all(c.isalnum() or c in '-_' for c in session_id):
         raise ValueError('session_id may only contain letters, digits, "-" and "_"')
@@ -106,9 +111,6 @@ def build_launch_command(
     if harness_id == 'claude':
         env = claude_env(base_url, alias)
         cmd = exe
-        if settings_file and settings_file.is_file():
-            quoted_settings = _quote_bin(str(settings_file.resolve()))
-            cmd += f' --settings {quoted_settings}'
         if session_id:
             cmd += f' --resume {session_id}'
         elif restore:
@@ -118,11 +120,13 @@ def build_launch_command(
             env = {'ANTHROPIC_API_KEY': '', **env}
         return unset + _env_prefix(env, 'ANTHROPIC_AUTH_TOKEN', key_file) + cmd
     if harness_id == 'codex':
-        cmd = f'{exe} --profile {CODEX_PROFILE}'
+        # Codex reads model/model_provider from the deploy-merged root of ~/.codex/config.toml;
+        # the API key arrives via LLMCODE_API_KEY exported below (env_key in [model_providers.llmcode]).
+        cmd = exe
         if session_id:
-            cmd = f'{exe} resume {session_id} --profile {CODEX_PROFILE}'
+            cmd = f'{exe} resume {session_id}'
         elif restore:
-            cmd = f'{exe} resume --last --profile {CODEX_PROFILE}'
+            cmd = f'{exe} resume --last'
         return _env_prefix({}, CODEX_KEY_ENV, key_file) + cmd
     raise ValueError(f"build_launch_command does not handle harness '{harness_id}'")
 

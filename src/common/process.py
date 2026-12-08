@@ -1,10 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-Cross-platform process lifecycle and terminal management for llmCode.
-Uniformly spawns background servers, kills child process trees, and launches CLI tools
-in interactive terminal windows on Windows, Linux, and macOS.
+Cross-platform process lifecycle and terminal management for llmCode:
+spawns background servers, kills child process trees, launches CLI tools in interactive
+terminal windows, and owns the per-role PID registry stop policy.
+
+Stop policy (C1): this module kills ONLY llmCode-owned PIDs recorded in the per-role
+registry (`config/pids/<role>.json`), each verified by `(pid, create_time)` so a recycled
+PID owned by an unrelated host process is never signalled. There are deliberately NO
+system-wide sweeps (`taskkill /IM`, WMI `Win32_Process`, `pgrep -f`): killing processes
+we do not own is unacceptable on shared machines.
 """
 import ctypes
+import json
 import os
 import shlex
 import shutil
@@ -12,10 +19,13 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
-from src.common.paths import PID_FILE, no_window_kwargs
+from src.common.paths import (
+    AGENT_ENV_FILE, API_KEY_FILE, DASH_TOKEN_FILE, PID_FILE, PIDS_DIR, no_window_kwargs,
+)
 
 
 def detect_terminal() -> Optional[str]:
@@ -122,6 +132,24 @@ def spawn_in_terminal(command_str: str, cwd: Path, title: str = "llmCode") -> su
                                 stderr=subprocess.DEVNULL, start_new_session=True)
 
 
+def _win_kernel32():
+    """Returns kernel32 with 64-bit-safe HANDLE restypes so OpenProcess/GetProcessTimes handles are not truncated on Win64."""
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    kernel32.GetExitCodeProcess.restype = ctypes.c_int
+    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.GetProcessTimes.restype = ctypes.c_int
+    kernel32.GetProcessTimes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_ulonglong),
+        ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_ulonglong),
+    ]
+    return kernel32
+
+
 def is_pid_alive(pid: int) -> bool:
     """Checks whether a process ID is currently alive across platforms."""
     if pid <= 0:
@@ -130,7 +158,7 @@ def is_pid_alive(pid: int) -> bool:
         try:
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
             STILL_ACTIVE = 259
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = _win_kernel32()
             handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
             if not handle:
                 return False
@@ -155,6 +183,128 @@ def is_pid_alive(pid: int) -> bool:
             return False
 
 
+def get_process_create_time(pid: int):
+    """
+    Returns a monotonic-ish creation-time token for `pid` (stdlib only, no psutil), or None if unreadable.
+    Used with the recorded PID to prove a process is still the *same* one we started and not a recycled PID.
+      - Windows: GetProcessTimes creation FILETIME as an integer (100ns ticks since 1601).
+      - Linux: field 22 (`starttime`, clock ticks since boot) sliced after the comm paren to survive spaces in argv[0].
+      - macOS: `ps -o lstart=` wall-clock string under LC_ALL=C for a locale-stable comparison token.
+    """
+    if pid <= 0:
+        return None
+    try:
+        if os.name == 'nt':
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            kernel32 = _win_kernel32()
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return None
+            try:
+                creation = ctypes.c_ulonglong(0)
+                exit_t = ctypes.c_ulonglong(0)
+                kernel_t = ctypes.c_ulonglong(0)
+                user_t = ctypes.c_ulonglong(0)
+                if not kernel32.GetProcessTimes(handle, ctypes.byref(creation), ctypes.byref(exit_t), ctypes.byref(kernel_t), ctypes.byref(user_t)):
+                    return None
+                return int(creation.value)
+            finally:
+                kernel32.CloseHandle(handle)
+        elif sys.platform == 'linux':
+            stat = Path(f'/proc/{int(pid)}/stat').read_text(encoding='utf-8')
+            after_comm = stat[stat.rfind(')') + 1:].split()
+            # Field (22) overall = index 19 within the post-comm fields (state is field 3 => index 0).
+            return int(after_comm[19])
+        else:
+            res = subprocess.run(
+                ['ps', '-p', str(int(pid)), '-o', 'lstart='],
+                capture_output=True, text=True, timeout=5, env={**os.environ, 'LC_ALL': 'C'},
+            )
+            token = (res.stdout or '').strip()
+            return token if res.returncode == 0 and token else None
+    except Exception:
+        return None
+
+
+def _pid_file_for(role: str) -> Path:
+    return PIDS_DIR / f'{role}.json'
+
+
+def register_role_pid(role: str, pid: int, create_time=None, exe: str = '', port: Optional[int] = None, host: str = '') -> bool:
+    """Atomically writes config/pids/<role>.json describing an llmCode-owned process. Never overwrites another live owner."""
+    if not pid or pid <= 0:
+        return False
+    PIDS_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        'pid': int(pid),
+        'create_time': create_time if create_time is not None else get_process_create_time(int(pid)),
+        'exe': str(exe or ''),
+        'port': port,
+        'host': host or '',
+        'recorded_at': time.time(),
+    }
+    try:
+        fd, tmp_str = __import__('tempfile').mkstemp(prefix=f'.{role}.', suffix='.tmp', dir=str(PIDS_DIR))
+        tmp_path = Path(tmp_str)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(payload, f)
+        os.replace(tmp_path, _pid_file_for(role))
+        return True
+    except Exception:
+        return False
+
+
+def read_role_pid(role: str) -> Optional[Dict]:
+    """Returns the recorded registry entry for `role`, or None if absent/corrupt."""
+    try:
+        pf = _pid_file_for(role)
+        if not pf.is_file():
+            return None
+        data = json.loads(pf.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def clear_role_pid(role: str) -> None:
+    """Removes config/pids/<role>.json (idempotent)."""
+    try:
+        _pid_file_for(role).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def is_pid_owned(pid: int, create_time=None) -> bool:
+    """True when `pid` is alive AND (when a token was recorded) its creation time still matches — i.e. not recycled."""
+    if not pid or pid <= 0 or not is_pid_alive(pid):
+        return False
+    if create_time in (None, ''):
+        return True
+    current = get_process_create_time(int(pid))
+    if current is None:
+        return False
+    try:
+        return str(current) == str(create_time)
+    except Exception:
+        return False
+
+
+def role_running(role: str) -> bool:
+    """True when the PID recorded for `role` is still alive and ownership-verified."""
+    entry = read_role_pid(role)
+    if not entry:
+        return False
+    try:
+        pid = int(entry.get('pid') or 0)
+    except (TypeError, ValueError):
+        return False
+    return is_pid_owned(pid, entry.get('create_time'))
+
+
+# Backwards/forwards-compatible alias used across app.py and llmcode.py.
+is_role_running = role_running
+
+
 def kill_process_tree(pid: int, timeout: int = 8) -> bool:
     """Cleanly terminate a process and all its children across Windows, Linux, and macOS."""
     if pid <= 0:
@@ -169,19 +319,23 @@ def kill_process_tree(pid: int, timeout: int = 8) -> bool:
         except Exception:
             return False
     else:
-        pgid = None
+        def _signal_tree(sig):
+            """Signal the target's whole group ONLY when it provably owns that group (target is a non-self leader); otherwise just the PID."""
+            try:
+                pgid = os.getpgid(pid)
+            except ProcessLookupError:
+                return True  # already gone
+            if pgid == pid and pgid != os.getpgrp():
+                os.killpg(pgid, sig)
+            else:
+                os.kill(pid, sig)
+
         try:
-            pgid = os.getpgid(pid)
-            os.killpg(pgid, signal.SIGTERM)
+            _signal_tree(signal.SIGTERM)
         except ProcessLookupError:
             return True
         except Exception:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                return True
-            except Exception:
-                pass
+            pass
 
         deadline = time.time() + max(0.5, float(timeout))
         while time.time() < deadline:
@@ -190,10 +344,7 @@ def kill_process_tree(pid: int, timeout: int = 8) -> bool:
             time.sleep(0.15)
 
         try:
-            if pgid is not None:
-                os.killpg(pgid, signal.SIGKILL)
-            else:
-                os.kill(pid, signal.SIGKILL)
+            _signal_tree(signal.SIGKILL)
             return True
         except ProcessLookupError:
             return True
@@ -207,63 +358,105 @@ def kill_process_tree(pid: int, timeout: int = 8) -> bool:
                 return False
 
 
+def _dash_connect_host(host: str) -> str:
+    """Maps wildcard/listen hosts to a dialable loopback address for client connections."""
+    if host in ('0.0.0.0', '::', '', None):
+        return '127.0.0.1'
+    return host
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = (host or '').lower()
+    return h.startswith('127.') or h == '::1' or h == 'localhost'
+
+
+def request_graceful_dash_stop(timeout: float = 5.0) -> bool:
+    """Sends POST /api/stop to the registered llm-dash (attaching X-LLMCode-Token when bound non-loopback). Returns True on success."""
+    entry = read_role_pid('dash')
+    if not entry:
+        return False
+    try:
+        port = int(entry.get('port') or 0)
+        if port <= 0:
+            return False
+        host = str(entry.get('host') or '')
+        url = f"http://{_dash_connect_host(host)}:{port}/api/stop"
+        req = urllib.request.Request(url, data=b'', method='POST')
+        if not _is_loopback_host(host) and DASH_TOKEN_FILE.is_file():
+            token = DASH_TOKEN_FILE.read_text(encoding='utf-8').strip()
+            if token:
+                req.add_header('X-LLMCode-Token', token)
+        with urllib.request.urlopen(req, timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
 def stop_all_services() -> dict:
     """
-    Stops the llm-dash daemon (via PID_FILE and process pattern) and any active
-    inference engine processes (llama-server, koboldcpp, ollama serve, mlx_lm.server)
-    across Windows, Linux, and macOS.
+    Stops ONLY llmCode-owned processes recorded in the per-role registry (config/pids/*.json),
+    each verified by `(pid, create_time)` so recycled PIDs are never signalled. No system-wide
+    sweeps are performed (C1). Afterwards it ALWAYS clears local secrets and reverts harness
+    config overrides even when zero live PIDs remain (C2).
     """
     stopped = []
 
-    # 1. Stop PID recorded in config/llmserver.pid
-    if PID_FILE.is_file():
+    # 0. Graceful dashboard stop via its own HTTP API (lets uvicorn flush/close log handles).
+    if request_graceful_dash_stop():
+        time.sleep(1.0)
+
+    # 1. Kill every registry-recorded role whose (pid, create_time) still proves ownership.
+    try:
+        role_files = sorted(PIDS_DIR.glob('*.json')) if PIDS_DIR.is_dir() else []
+    except Exception:
+        role_files = []
+    for pf in role_files:
+        role = pf.stem
         try:
-            pid_str = PID_FILE.read_text(encoding='utf-8').strip()
-            if pid_str.isdigit():
-                pid = int(pid_str)
-                if is_pid_alive(pid):
-                    kill_process_tree(pid)
-                    stopped.append(f"llm-dash (PID {pid})")
+            data = json.loads(pf.read_text(encoding='utf-8'))
+            pid = int(data.get('pid') or 0)
+        except Exception:
+            pid = 0
+        if not pid:
+            continue
+        entry_ct = data.get('create_time') if isinstance(data, dict) else None
+        try:
+            if is_pid_owned(pid, entry_ct):
+                kill_process_tree(pid, timeout=6)
+                stopped.append(f"{role} (PID {pid})")
+            elif is_pid_alive(pid):
+                # PID was recycled to another process: never signal it. Log-only via registry clear below.
+                pass
         except Exception:
             pass
-        PID_FILE.unlink(missing_ok=True)
 
-    # 2. Platform-specific sweep for orphaned dashboard or backend processes
-    if os.name == 'nt':
-        for img in ('llama-server.exe', 'koboldcpp.exe', 'ollama.exe', 'litellm.exe'):
-            res = subprocess.run(
-                ['taskkill', '/F', '/IM', img],
-                capture_output=True, text=True, **no_window_kwargs(),
-            )
-            if res.returncode == 0:
-                stopped.append(img)
-        # Also kill uvicorn app:app processes via PowerShell / WMI filter
-        ps_cmd = (
-            "Get-CimInstance Win32_Process | Where-Object { "
-            "$_.CommandLine -match 'uvicorn.*app:app' -or $_.CommandLine -match 'koboldcpp\\.py' "
-            "} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-        )
-        subprocess.run(['powershell', '-NoProfile', '-Command', ps_cmd], capture_output=True, **no_window_kwargs())
-    else:
-        skip_pids = {str(os.getpid()), str(os.getppid())}
-        patterns = [
-            ('llm-dash', r'uvicorn.*app:app'),
-            ('llama-server', r'(^|/)llama-server(\s|$)'),
-            ('koboldcpp', r'(^|/)koboldcpp(\.py)?(\s|$)'),
-            ('ollama', r'(^|/)ollama\s+serve(\s|$)'),
-            ('mlx-lm', r'mlx_lm\.server'),
-            ('litellm-proxy', r'litellm.*--config'),
-        ]
-        for label, pat in patterns:
-            res = subprocess.run(['pgrep', '-f', pat], capture_output=True, text=True)
-            if res.returncode == 0 and res.stdout.strip():
-                pids = [p.strip() for p in res.stdout.splitlines() if p.strip() and p.strip() not in skip_pids]
-                if pids:
-                    for pid in pids:
-                        try:
-                            kill_process_tree(int(pid), timeout=4)
-                        except Exception:
-                            pass
-                    stopped.append(label)
+    # 2. Clear per-role registry, dashboard token and the legacy single PID file.
+    try:
+        for pf in (role_files or []):
+            pf.unlink(missing_ok=True)
+        if PIDS_DIR.is_dir():
+            try:
+                PIDS_DIR.rmdir()
+            except OSError:
+                pass  # non-empty dir keeps tmp leftovers; harmless
+    except Exception:
+        pass
+    DASH_TOKEN_FILE.unlink(missing_ok=True)
+    PID_FILE.unlink(missing_ok=True)
+
+    # 3. C2: always clear local secrets and revert global harness configs (even with 0 live PIDs).
+    try:
+        API_KEY_FILE.unlink(missing_ok=True)
+        AGENT_ENV_FILE.unlink(missing_ok=True)
+    except Exception:
+        pass
+    try:
+        # Lazy import avoids a circular import at module load (app.py imports this module).
+        from src.common.harness_config import revert_harness_configs
+        revert_harness_configs()
+    except ImportError as exc:
+        print(f"WARNING: harness config revert unavailable: {exc}", file=sys.stderr)
+    except Exception as exc:
+        print(f"WARNING: failed to revert harness configs during stop: {exc}", file=sys.stderr)
 
     return {'stopped': stopped}

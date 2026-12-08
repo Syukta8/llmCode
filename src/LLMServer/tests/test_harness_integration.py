@@ -1,19 +1,26 @@
 # -*- coding: utf-8 -*-
 """
-Tests for CLI Coding Agent Harness Migration:
+Tests for CLI Coding Agent Harness Integration (contract C3 direct merge):
   - Harness registry (OpenCode, Claude Code, Codex)
-  - Non-destructive Codex profile writer & backups
+  - Merge-safe global config writers & first-touch revert state
   - Native vs. LiteLLM endpoint resolution
   - FastAPI harness status and launch routes
 """
 import json
-import os
 import shutil
 import tempfile
-import tomllib
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10/3.11 fallback (P1-3: never a hard dependency)
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        tomllib = None
 
 from fastapi.testclient import TestClient
 
@@ -29,8 +36,7 @@ from src.common.harness import (
 from src.common.harness_config import (
     backup,
     write_claude_settings,
-    write_codex_profile,
-    DEFAULT_MCP_SERVERS,
+    write_codex_default_config,
     BLOCK_BEGIN,
     BLOCK_END,
 )
@@ -47,6 +53,24 @@ class TestHarnessIntegration(unittest.TestCase):
         self.tmp_dir = Path(tempfile.mkdtemp(prefix="test_harness_"))
         self.home_dir = self.tmp_dir / "user_home"
         self.home_dir.mkdir(parents=True, exist_ok=True)
+        # P0-10 isolation: harness state, credentials and PID registry all live in the temp dir.
+        self._stack = ExitStack()
+        self.addCleanup(self._stack.close)
+        cfg = self.tmp_dir / 'config'
+        cfg.mkdir(parents=True, exist_ok=True)
+        for target, path in (
+            ('src.common.harness_config.HARNESS_STATE_FILE', cfg / 'harness_state.json'),
+            ('src.common.harness_config.MCP_SECRETS_FILE', cfg / 'mcp_secrets.json'),
+            ('src.common.harness_config.API_KEY_FILE', cfg / 'api_key_default'),
+            ('src.common.paths.AGENT_ENV_FILE', cfg / 'agent.env'),
+            ('src.common.paths.DASH_TOKEN_FILE', cfg / 'dash_token'),
+            ('src.common.process.PIDS_DIR', cfg / 'pids'),
+            ('src.common.process.PID_FILE', cfg / 'llmserver.pid'),
+            ('src.common.process.API_KEY_FILE', cfg / 'api_key_default'),
+            ('src.common.process.AGENT_ENV_FILE', cfg / 'agent.env'),
+            ('src.common.process.DASH_TOKEN_FILE', cfg / 'dash_token'),
+        ):
+            self._stack.enter_context(patch(target, path))
         self.client = TestClient(app)
 
     def tearDown(self):
@@ -81,13 +105,13 @@ class TestHarnessIntegration(unittest.TestCase):
         self.assertEqual(env['ENABLE_TOOL_SEARCH'], "false")
         self.assertEqual(env['CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS'], "1")
 
-        # write_claude_settings preserves both flags in settings.json and llmcode.settings.json
+        # C3: write_claude_settings merges DIRECTLY into the real global settings.json; no isolated file.
         settings_path = write_claude_settings(self.home_dir, "http://127.0.0.1:8080", "test-model", context=65536)
-        local_settings_path = self.home_dir / '.claude' / 'llmcode.settings.json'
-        for p in (settings_path, local_settings_path):
-            parsed = json.loads(p.read_text(encoding='utf-8'))
-            self.assertEqual(parsed['env']['ENABLE_TOOL_SEARCH'], "false")
-            self.assertEqual(parsed['env']['CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS'], "1")
+        self.assertEqual(settings_path.name, 'settings.json')
+        parsed = json.loads(settings_path.read_text(encoding='utf-8'))
+        self.assertEqual(parsed['env']['ENABLE_TOOL_SEARCH'], "false")
+        self.assertEqual(parsed['env']['CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS'], "1")
+        self.assertFalse((self.home_dir / '.claude' / 'llmcode.settings.json').exists())
 
         # Context warnings
         warn_small = context_warning('claude', 8192)
@@ -98,7 +122,7 @@ class TestHarnessIntegration(unittest.TestCase):
         self.assertIsNone(warn_ok)
 
     def test_build_launch_command(self):
-        """Verifies terminal command synthesis for Claude and Codex with sessions."""
+        """Verifies terminal command synthesis for Claude and Codex with sessions (no --settings/--profile)."""
         key_file = self.tmp_dir / 'api_key'
         key_file.write_text('sk-test-token-1234', encoding='utf-8')
 
@@ -113,8 +137,9 @@ class TestHarnessIntegration(unittest.TestCase):
         )
         self.assertIn('ANTHROPIC_BASE_URL', cmd_claude)
         self.assertIn('/path/to/claude --continue', cmd_claude)
+        self.assertNotIn('--settings', cmd_claude)
 
-        # Codex command with profile and custom session
+        # Codex command: C3 runs plain defaults (root config.toml merge), custom session resume.
         cmd_codex = build_launch_command(
             'codex',
             '/path/to/codex',
@@ -124,16 +149,16 @@ class TestHarnessIntegration(unittest.TestCase):
             key_file=key_file,
         )
         self.assertIn(CODEX_KEY_ENV, cmd_codex)
-        self.assertIn(f'--profile {CODEX_PROFILE}', cmd_codex)
+        self.assertNotIn('--profile', cmd_codex)
         self.assertIn('resume sess_abc123', cmd_codex)
 
-    def test_codex_profile_non_destructive_upsert(self):
-        """Verifies write_codex_profile writes standalone llmcode.config.toml and cleans legacy config.toml."""
+    def test_codex_direct_merge_non_destructive(self):
+        """Verifies write_codex_default_config merges root keys in-place, preserving user TOML + comments."""
         codex_dir = self.home_dir / '.codex'
-        codex_dir.mkdir(parents=True, exist_ok=True)
+        codex_dir.mkdir(parents=True)
         config_toml = codex_dir / 'config.toml'
 
-        # Existing user config with custom settings, custom MCP, and a legacy llmcode block
+        # Existing user config with custom settings, custom MCP, and a legacy llmcode managed block
         user_initial_toml = (
             '# User custom settings\n'
             'user_preference = "dark"\n\n'
@@ -151,53 +176,48 @@ class TestHarnessIntegration(unittest.TestCase):
         )
         config_toml.write_text(user_initial_toml, encoding='utf-8')
 
-        # Run write_codex_profile
-        written_path = write_codex_profile(self.home_dir, "http://127.0.0.1:8080", "local-qwen", context=32768)
-        self.assertEqual(written_path, codex_dir / 'llmcode.config.toml')
-        self.assertTrue(written_path.is_file())
-
-        # Verify legacy block was stripped from config.toml and backup was created
-        baks = list(codex_dir.glob('config.toml.bak-*'))
-        self.assertEqual(len(baks), 1)
-        self.assertEqual(baks[0].read_text(encoding='utf-8'), user_initial_toml)
+        written_path = write_codex_default_config(self.home_dir, "http://127.0.0.1:8080", "local-qwen", context=32768)
+        self.assertEqual(written_path, config_toml)  # merged into the REAL global config (C3)
+        self.assertFalse((codex_dir / 'llmcode.config.toml').exists())
 
         cfg_content = config_toml.read_text(encoding='utf-8')
+        # Legacy block stripped; a backup of the pre-merge file exists.
         self.assertNotIn(BLOCK_BEGIN, cfg_content)
         self.assertNotIn('[profiles.llmcode]', cfg_content)
-        user_cfg = tomllib.loads(cfg_content)
-        self.assertEqual(user_cfg.get('user_preference'), "dark")
-        self.assertEqual(user_cfg['model_providers']['my_cloud']['name'], "My Cloud Provider")
-        self.assertTrue(user_cfg['mcp_servers']['my_custom_mcp']['enabled'])
+        baks = list(codex_dir.glob('config.toml.bak-*'))
+        self.assertTrue(len(baks) >= 1)
+        self.assertIn(user_initial_toml, [b.read_text(encoding='utf-8') for b in baks])
 
-        # Parse profile TOML
-        profile_content = written_path.read_text(encoding='utf-8')
-        self.assertIn(BLOCK_BEGIN, profile_content)
-        self.assertIn(BLOCK_END, profile_content)
+        # User sections preserved verbatim.
+        self.assertIn('# User custom settings', cfg_content)
+        self.assertIn('user_preference = "dark"', cfg_content)
+        self.assertIn('[model_providers.my_cloud]', cfg_content)
+        self.assertIn('[mcp_servers.my_custom_mcp]', cfg_content)
 
-        data = tomllib.loads(profile_content)
-        # Top-level profile keys for Codex v0.167+
-        self.assertEqual(data.get('model'), "local-qwen")
-        self.assertEqual(data.get('model_provider'), CODEX_PROFILE)
-        self.assertEqual(data.get('model_context_window'), 32768)
+        if tomllib is not None:
+            data = tomllib.loads(cfg_content)
+            self.assertEqual(data.get('user_preference'), "dark")
+            self.assertEqual(data['model_providers']['my_cloud']['name'], "My Cloud Provider")
+            self.assertTrue(data['mcp_servers']['my_custom_mcp']['enabled'])
+            # Root deploy keys merged in place.
+            self.assertEqual(data.get('model'), "local-qwen")
+            self.assertEqual(data.get('model_provider'), CODEX_PROFILE)
+            self.assertEqual(data.get('model_context_window'), 32768)
+            self.assertIn(CODEX_PROFILE, data['model_providers'])
+            self.assertEqual(data['model_providers'][CODEX_PROFILE]['base_url'], "http://127.0.0.1:8080/v1")
+            self.assertEqual(data['model_providers'][CODEX_PROFILE]['wire_api'], "responses")
+        else:
+            self.assertIn('model = "local-qwen"', cfg_content)
+            self.assertIn('[model_providers.llmcode]', cfg_content)
 
-        # Provider table
-        self.assertIn(CODEX_PROFILE, data['model_providers'])
-        self.assertEqual(data['model_providers'][CODEX_PROFILE]['base_url'], "http://127.0.0.1:8080/v1")
-        self.assertEqual(data['model_providers'][CODEX_PROFILE]['wire_api'], "responses")
-
-        # Default MCP servers registered and disabled
-        for mcp in DEFAULT_MCP_SERVERS:
-            self.assertIn(mcp, data['mcp_servers'])
-            self.assertFalse(data['mcp_servers'][mcp]['enabled'])
-
-        # Idempotency: re-running does not create another backup of config.toml or llmcode.config.toml
-        write_codex_profile(self.home_dir, "http://127.0.0.1:8080", "local-qwen", context=32768)
-        self.assertEqual(len(list(codex_dir.glob('config.toml.bak-*'))), 1)
-        self.assertEqual(len(list(codex_dir.glob('llmcode.config.toml.bak-*'))), 0)
-
-        # Changing profile creates backup of llmcode.config.toml
-        write_codex_profile(self.home_dir, "http://127.0.0.1:8080", "updated-qwen", context=65536)
-        self.assertEqual(len(list(codex_dir.glob('llmcode.config.toml.bak-*'))), 1)
+    def test_codex_merge_backups_are_bounded(self):
+        """Repeated deploys never grow unbounded .bak-* files (cap 3 newest)."""
+        codex_dir = self.home_dir / '.codex'
+        codex_dir.mkdir(parents=True)
+        config_toml = codex_dir / 'config.toml'
+        for i in range(6):
+            write_codex_default_config(self.home_dir, "http://127.0.0.1:8080", f"model-{i}", context=32768)
+            self.assertLessEqual(len(list(codex_dir.glob('config.toml.bak-*'))), 3)
 
     def test_endpoint_probe_and_resolution(self):
         """Verifies native multi-turn probe detection and fallback to LiteLLM proxy."""
@@ -220,54 +240,55 @@ class TestHarnessIntegration(unittest.TestCase):
             self.assertEqual(base_url, 'http://127.0.0.1:8080')
             self.assertEqual(mode, 'native')
 
-        # 2. Mock 500 Server Error (e.g. Jinja Exception) -> triggers proxy fallback
+        # 2. Mock probe failure -> triggers proxy fallback
         with patch('src.common.endpoint.probe_native', return_value=False), \
              patch('src.common.endpoint.ensure_litellm_proxy', return_value='http://127.0.0.1:8180') as mock_proxy:
             base_url, mode = resolve_base_url('anthropic', 8080, 'alias', 'key')
             self.assertEqual(base_url, 'http://127.0.0.1:8180')
             self.assertEqual(mode, 'proxy')
             mock_proxy.assert_called_once_with('http://127.0.0.1:8080', 8080, 'alias', 'key')
-            self.assertEqual(mode, 'proxy')
-            mock_proxy.assert_called_once_with('http://127.0.0.1:8080', 8080, 'alias', 'key')
 
     def test_fastapi_harness_status_endpoints(self):
         """Verifies GET /api/harness/status, GET /api/harness/{id}/status, and legacy opencode route."""
-        # All harnesses status
-        resp = self.client.get('/api/harness/status')
-        self.assertEqual(resp.status_code, 200)
-        data = resp.json()
-        self.assertIn('harnesses', data)
-        self.assertIn('opencode', data['harnesses'])
-        self.assertIn('claude', data['harnesses'])
-        self.assertIn('codex', data['harnesses'])
-        self.assertIn('proxy', data)
+        import src.LLMServer.app as app_mod
 
-        # Single harness status
-        r_claude = self.client.get('/api/harness/claude/status')
-        self.assertEqual(r_claude.status_code, 200)
-        self.assertEqual(r_claude.json()['label'], 'Claude Code')
+        # P0-10: these routes call sync_config(), which would scan+save the REAL repo config.
+        fake_cfg = {'agents': {'opencode': None, 'claude': '/usr/local/bin/claude', 'codex': None}}
+        with patch.object(app_mod, 'sync_config', return_value=fake_cfg):
+            # All harnesses status
+            resp = self.client.get('/api/harness/status')
+            self.assertEqual(resp.status_code, 200)
+            data = resp.json()
+            self.assertIn('harnesses', data)
+            self.assertIn('opencode', data['harnesses'])
+            self.assertIn('claude', data['harnesses'])
+            self.assertIn('codex', data['harnesses'])
+            self.assertIn('proxy', data)
 
-        # Legacy opencode endpoint compatibility
-        r_oc = self.client.get('/api/opencode/status')
-        self.assertEqual(r_oc.status_code, 200)
-        self.assertEqual(r_oc.json()['label'], 'OpenCode')
+            # Single harness status
+            r_claude = self.client.get('/api/harness/claude/status')
+            self.assertEqual(r_claude.status_code, 200)
+            self.assertEqual(r_claude.json()['label'], 'Claude Code')
 
-        # Invalid harness returns 400
-        r_invalid = self.client.get('/api/harness/nonexistent/status')
-        self.assertEqual(r_invalid.status_code, 400)
+            # Legacy opencode endpoint compatibility
+            r_oc = self.client.get('/api/opencode/status')
+            self.assertEqual(r_oc.status_code, 200)
+            self.assertEqual(r_oc.json()['label'], 'OpenCode')
 
-        # Retired aider status returns 404 (route removed)
-        r_aider = self.client.get('/api/aider/status')
-        self.assertEqual(r_aider.status_code, 404)
+            # Invalid harness returns 400
+            r_invalid = self.client.get('/api/harness/nonexistent/status')
+            self.assertEqual(r_invalid.status_code, 400)
+
+            # Retired aider status returns 404 (route removed)
+            r_aider = self.client.get('/api/aider/status')
+            self.assertEqual(r_aider.status_code, 404)
 
     def test_write_opencode_config_v2_schema(self):
         """Verifies write_opencode_config emits clean v2 schema without legacy redundant keys."""
-        import src.LLMServer.app as app_mod
-
         cfg_path = self.home_dir / '.config' / 'opencode' / 'opencode.jsonc'
-        with patch.object(app_mod, 'GLOBAL_OPENCODE_CONFIG', cfg_path), \
-             patch.object(app_mod, 'HOME', self.home_dir):
-            app_mod.write_opencode_config(self.tmp_dir, 'llamacpp', 8080, context_limit=65536, mcp_servers={})
+        with patch('src.common.harness_config.GLOBAL_OPENCODE_CONFIG', cfg_path):
+            from src.common.harness_config import write_opencode_config
+            write_opencode_config(self.tmp_dir, 'llamacpp', 8080, context_limit=65536, mcp_servers={})
 
         data = json.loads(cfg_path.read_text(encoding='utf-8'))
         self.assertEqual(data['model'], 'llmcode/llamacpp')
@@ -309,9 +330,9 @@ class TestHarnessIntegration(unittest.TestCase):
             ['opencode'],
         )
 
-    def test_claude_apikey_helper_and_codex_shim(self):
-        """Verifies Claude apiKeyHelper cleanup/generation, Codex shim, and scoped setup_all_agent_configs."""
-        from src.common.harness_config import write_codex_shim, setup_all_agent_configs
+    def test_claude_apikey_helper_and_setup_sync_is_mcp_only(self):
+        """Verifies Claude apiKeyHelper generation and that setup-time sync writes MCP config only (C3)."""
+        from src.common.harness_config import setup_all_agent_configs
 
         key_file = self.tmp_dir / 'api_key'
         key_file.write_text('sk-local-test', encoding='utf-8')
@@ -329,13 +350,7 @@ class TestHarnessIntegration(unittest.TestCase):
         self.assertNotIn('ANTHROPIC_API_KEY', parsed['env'])
         self.assertEqual(parsed['env']['ANTHROPIC_BASE_URL'], 'http://127.0.0.1:8180')
 
-        shims = write_codex_shim(self.home_dir, '/path/to/codex', key_file=key_file)
-        self.assertEqual(len(shims), 1)
-        self.assertTrue(shims[0].is_file())
-        shim_text = shims[0].read_text(encoding='utf-8')
-        self.assertIn(CODEX_KEY_ENV, shim_text)
-        self.assertIn(f'--profile {CODEX_PROFILE}', shim_text)
-
+        # Setup-time sync (opencode only) touches nothing for claude/codex selection paths...
         isolated_home = self.tmp_dir / 'opencode_only_home'
         isolated_home.mkdir(parents=True, exist_ok=True)
         res = setup_all_agent_configs(home=isolated_home, selected_agents=['opencode'])
@@ -343,8 +358,21 @@ class TestHarnessIntegration(unittest.TestCase):
         self.assertFalse((isolated_home / '.claude').exists())
         self.assertFalse((isolated_home / '.codex').exists())
 
-    def test_sync_external_harnesses_updates_proxy_base_url(self):
-        """Verifies _sync_external_harnesses starts proxy directly and syncs proxy base_url into Claude settings."""
+        # ...and for claude/codex writes MCP config ONLY — no endpoint/model overrides, no shims.
+        mcp_home = self.tmp_dir / 'mcp_only_home'
+        mcp_home.mkdir(parents=True, exist_ok=True)
+        res2 = setup_all_agent_configs(home=mcp_home, selected_agents=['claude', 'codex'])
+        self.assertEqual(set(res2.keys()), {'claude_mcp', 'codex_mcp'})
+        claude_json = json.loads((mcp_home / '.claude.json').read_text(encoding='utf-8'))
+        self.assertIn('mcpServers', claude_json)
+        settings_file = mcp_home / '.claude' / 'settings.json'
+        self.assertFalse(settings_file.exists())  # never written before deploy
+        codex_toml = (mcp_home / '.codex' / 'config.toml').read_text(encoding='utf-8')
+        self.assertNotIn('model_provider', codex_toml)
+        self.assertFalse((mcp_home / '.codex' / 'llmcode.config.toml').exists())
+
+    def test_sync_external_harnesses_writes_direct_global_settings(self):
+        """_sync_external_harnesses merges the proxy base_url DIRECTLY into global Claude settings (C3)."""
         import src.LLMServer.app as app_mod
 
         fake_cfg = {
@@ -352,20 +380,24 @@ class TestHarnessIntegration(unittest.TestCase):
             'agents': {'claude_installed': True, 'codex_installed': False},
         }
         with patch.object(app_mod, 'HOME', self.home_dir), \
+             patch.object(app_mod, 'LOG_FILE', self.tmp_dir / 'sync.log'), \
              patch.object(app_mod, 'load_config', return_value=fake_cfg), \
+             patch.object(app_mod, '_wait_engine_ready', return_value=True), \
              patch.object(app_mod, 'ensure_litellm_proxy', return_value='http://127.0.0.1:8180') as mock_proxy:
             app_mod._sync_external_harnesses('llamacpp', 65536, 'sk-test')
 
-        mock_proxy.assert_called_once_with(f'http://127.0.0.1:{app_mod.PORT}', app_mod.PORT, 'llamacpp', 'sk-test')
-        parsed = json.loads((self.home_dir / '.claude' / 'llmcode.settings.json').read_text(encoding='utf-8'))
+        parsed = json.loads((self.home_dir / '.claude' / 'settings.json').read_text(encoding='utf-8'))
         self.assertEqual(parsed['env']['ANTHROPIC_BASE_URL'], 'http://127.0.0.1:8180')
         self.assertIn('apiKeyHelper', parsed)
+        # No isolated side file is ever created (C3).
+        self.assertFalse((self.home_dir / '.claude' / 'llmcode.settings.json').exists())
 
     def test_litellm_proxy_sets_utf8_env(self):
         """Verifies ensure_litellm_proxy exports UTF-8 env vars so Windows cp1252 does not crash banner output."""
         import src.common.endpoint as ep
 
         mock_proc = MagicMock()
+        mock_proc.pid = 42426  # int pid: register_role_pid JSON-serializes it (P0-10)
         mock_proc.poll.return_value = None
         fake_exe = self.tmp_dir / 'litellm.exe'
         fake_exe.write_text('', encoding='utf-8')

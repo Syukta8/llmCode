@@ -88,6 +88,8 @@ class TestDSparkSupport(unittest.TestCase):
              patch.object(server_app, 'sync_config', return_value={}), \
              patch.object(server_app, 'rotate_api_key', return_value='test-key'), \
              patch.object(server_app.time, 'sleep', return_value=None), \
+             patch('src.common.process.PIDS_DIR', self.root / 'pids'), \
+             patch('src.common.process.PID_FILE', self.root / 'llmserver.pid'), \
              patch.object(server_app.subprocess, 'Popen', return_value=fake_proc) as mock_popen:
             try:
                 args = server_app.launch_backend_process('llama.cpp', self.main_gguf, params)
@@ -124,6 +126,9 @@ class TestDSparkSupport(unittest.TestCase):
         self.assertEqual(active['spec_type'], 'draft-dspark')
         self.assertTrue(active['dspark_active'])
         self.assertFalse(active['mtp_active'])
+        # P0-6 fail-closed: probe returned no supported flags -> fork-only flags never emitted.
+        self.assertNotIn('--ple', args)
+        self.assertNotIn('--lazy-mode', args)
 
     def test_auto_mode_dspark_omits_pmin_when_not_in_custom_flags(self):
         params = server_app.Deploy(
@@ -191,26 +196,44 @@ class TestDSparkSupport(unittest.TestCase):
             reasoning='on',
             custom_flags='',
         )
+        # P1-3/P0-1: cmd_serve now runs via Popen + role registry; mock Popen with an int pid.
+        fake_proc = MagicMock()
+        fake_proc.pid = 42425
+        fake_proc.poll.return_value = None
+        fake_proc.wait.return_value = 0
         with patch.object(llmcode, 'MODEL_DIR', self.model_dir), \
              patch.object(llmcode, 'sync_config'), \
              patch.object(llmcode, 'get_llama_server_binary', return_value=self.fake_llama), \
-             patch.object(llmcode.subprocess, 'run') as mock_run:
+             patch.object(llmcode, 'get_binary_supported_flags', return_value=set()), \
+             patch('src.common.process.PIDS_DIR', self.root / 'pids'), \
+             patch('src.common.process.PID_FILE', self.root / 'llmserver.pid'), \
+             patch('src.common.endpoint.stop_litellm_proxy') as mock_stop_proxy, \
+             patch('src.common.harness_config.revert_harness_configs', return_value=[]) as mock_revert, \
+             patch.object(llmcode.subprocess, 'Popen', return_value=fake_proc) as mock_popen:
             rc = llmcode.cmd_serve(argparse.Namespace(**base_ns))
             self.assertEqual(rc, 0)
-            cmd = mock_run.call_args[0][0]
+            cmd = mock_popen.call_args[0][0]
             # Default selection skipped dspark-*.gguf and picked main model
             self.assertEqual(Path(cmd[cmd.index('--model') + 1]).resolve(), self.main_gguf.resolve())
             self.assertEqual(cmd[cmd.index('--spec-type') + 1], 'draft-dspark')
             self.assertEqual(Path(cmd[cmd.index('--spec-draft-model') + 1]).resolve(), self.dspark_gguf.resolve())
             self.assertEqual(cmd[cmd.index('--spec-draft-ngl') + 1], '99')
+            # P0-6 fail-closed: empty probe result never yields fork-only flags.
+            self.assertNotIn('--ple', cmd)
+            self.assertNotIn('--lazy-mode', cmd)
 
             # --spec-mode off omits DSpark flags
+            mock_popen.reset_mock()
             off_ns = dict(base_ns, spec_mode='off')
             rc2 = llmcode.cmd_serve(argparse.Namespace(**off_ns))
             self.assertEqual(rc2, 0)
-            cmd2 = mock_run.call_args[0][0]
+            cmd2 = mock_popen.call_args[0][0]
             self.assertNotIn('--spec-type', cmd2)
             self.assertNotIn('--spec-draft-model', cmd2)
+
+        # C2: engine exit tears down proxy and reverts harness configs when no dashboard is live.
+        mock_stop_proxy.assert_called()
+        mock_revert.assert_called()
 
 
 if __name__ == '__main__':

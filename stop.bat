@@ -16,9 +16,7 @@ if exist "%VENV_PY%" (
     python "%SCRIPT_DIR%llmcode.py" stop 2>nul
 )
 
-taskkill /F /IM llama-server.exe >nul 2>&1
-taskkill /F /IM koboldcpp.exe >nul 2>&1
-taskkill /F /IM ollama.exe >nul 2>&1
-taskkill /F /IM litellm.exe >nul 2>&1
+REM C1: no system-wide taskkill sweeps here - llmcode.py stop kills only PID-registry-owned processes
+REM (verified by pid + create_time) and clears config/pids, api_key, agent.env and harness overrides.
 if exist "%SCRIPT_DIR%config\llmserver.pid" del /f /q "%SCRIPT_DIR%config\llmserver.pid" >nul 2>&1
 echo All llmCode services stopped.

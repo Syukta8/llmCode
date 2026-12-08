@@ -44,6 +44,12 @@ API_KEY_FILE = CONFIG_DIR / 'api_key'
 AGENT_ENV_FILE = CONFIG_DIR / 'agent.env'
 DEPLOY_STATE_FILE = CONFIG_DIR / 'deploy_state.json'
 
+# Per-role PID registry: one atomic JSON file per role eliminates cross-process read-modify-write races.
+PIDS_DIR = CONFIG_DIR / 'pids'
+HARNESS_STATE_FILE = CONFIG_DIR / 'harness_state.json'
+DASH_TOKEN_FILE = CONFIG_DIR / 'dash_token'
+MCP_SECRETS_FILE = CONFIG_DIR / 'mcp_secrets.json'
+
 # Legacy file pointers
 SETTINGS_FILE = CONFIG_FILE
 DOWNLOADS_FILE = CONFIG_FILE
@@ -78,15 +84,19 @@ def write_secret(path: Path, content: str) -> None:
         if os.name == 'nt':
             try:
                 username = os.environ.get('USERNAME', '')
-                if username:
-                    subprocess.run(
-                        ['icacls', str(tmp_path), '/inheritance:r', '/grant:r', f'{username}:F'],
+                domain = os.environ.get('USERDOMAIN', '')
+                principal = f'{domain}\\{username}' if (username and domain) else username
+                if principal:
+                    res = subprocess.run(
+                        ['icacls', str(tmp_path), '/inheritance:r', '/grant:r', f'{principal}:F'],
                         capture_output=True,
                         check=False,
                         **no_window_kwargs(),
                     )
-            except Exception:
-                pass
+                    if res.returncode != 0:
+                        print(f"WARNING: icacls exited {res.returncode} while restricting permissions on '{path}'; the secret file may be readable by other users.", file=sys.stderr)
+            except Exception as exc:
+                print(f"WARNING: failed to apply Windows ACL to '{path}': {exc}", file=sys.stderr)
         else:
             try:
                 os.chmod(tmp_path, 0o600)

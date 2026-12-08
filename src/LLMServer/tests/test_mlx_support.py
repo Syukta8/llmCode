@@ -129,10 +129,16 @@ class TestMlxSupport(unittest.TestCase):
              patch.object(server_app, 'get_mlx_python', return_value=fake_py), \
              patch.object(server_app, 'sync_config', return_value={}), \
              patch.object(server_app, 'rotate_api_key', return_value='test-key'), \
+             patch('src.common.process.PIDS_DIR', self.root / 'pids'), \
+             patch('src.common.process.PID_FILE', self.root / 'llmserver.pid'), \
              patch.object(server_app.time, 'sleep', return_value=None), \
              patch.object(server_app.subprocess, 'Popen', return_value=fake_proc) as popen_mock:
             try:
                 args = server_app.launch_backend_process('mlx', mlx_dir, params)
+                # P0-1: engine ownership registered in the per-role PID registry.
+                reg = self.root / 'pids' / 'engine.json'
+                self.assertTrue(reg.is_file())
+                self.assertEqual(json.loads(reg.read_text(encoding='utf-8'))['pid'], 4242)
                 self.assertEqual(args[0], str(fake_py))
                 self.assertEqual(args[1:3], ['-m', 'mlx_lm.server'])
                 self.assertIn('--host', args)
@@ -147,6 +153,7 @@ class TestMlxSupport(unittest.TestCase):
                 if server_app.log_handle:
                     server_app.log_handle.close()
                     server_app.log_handle = None
+                server_app.proc = None
 
     def test_proxy_yaml_and_lan_bind_for_mlx(self):
         yaml_text = _proxy_yaml('http://127.0.0.1:8080', 'mlx', upstream_model='/models/qwen-mlx')
@@ -154,6 +161,8 @@ class TestMlxSupport(unittest.TestCase):
         self.assertIn('model: "openai//models/qwen-mlx"', yaml_text)
 
         with patch.object(server_app, 'load_config', return_value={'selected_agents': [], 'agents': {}}), \
+             patch.object(server_app, 'LOG_FILE', self.root / 'sync.log'), \
+             patch.object(server_app, '_wait_engine_ready', return_value=True), \
              patch.object(server_app, 'ensure_litellm_proxy', return_value='http://127.0.0.1:8180') as ensure_mock:
             server_app._sync_external_harnesses(
                 'mlx', 8192, 'secret-key', backend='mlx', upstream_model='/models/qwen-mlx', lan_access=True

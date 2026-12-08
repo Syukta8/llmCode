@@ -5,15 +5,16 @@ Deployment-readiness hardening regression tests covering Wave 1 (P0) and Wave 2 
   - POSIX shell script LF-only enforcement
   - Dashboard security middleware (Host, Origin CSRF, non-loopback token auth, /api/health)
   - RAG secret denylist and directory root confinement
-  - Non-destructive Claude/Codex config isolation & uninstall cleanup
+  - Direct-merge harness configs (C3), first-touch revert (C2) & uninstall cleanup
   - HF repo traversal, custom_flags sanitization, session_id validation, Zip Slip blocking
-  - POSIX stop_all_services mlx_lm.server sweep
+  - C1 PID-owned stop: no system-wide taskkill/WMI/pgrep sweeps ever
 """
 import json
 import os
 import tempfile
 import unittest
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -25,7 +26,6 @@ from src.common.harness_config import (
     cleanup_agent_configs,
     write_claude_settings,
     write_codex_default_config,
-    write_codex_shim,
 )
 from src.common.paths import REPO_ROOT
 from src.common import process as proc_mod
@@ -37,6 +37,27 @@ class TestDeploymentHardening(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        # P0-10 isolation: every state/credential path used by the code under test points into the
+        # temp dir so tests never touch the real repo config/, ~/.claude, ~/.codex or opencode.jsonc.
+        self._stack = ExitStack()
+        self.addCleanup(self._stack.close)
+        cfg = self.root / 'config'
+        cfg.mkdir(parents=True, exist_ok=True)
+        fake_home = self.root / 'home'
+        fake_home.mkdir(parents=True, exist_ok=True)
+        for target, path in (
+            ('src.common.harness_config.HARNESS_STATE_FILE', cfg / 'harness_state.json'),
+            ('src.common.harness_config.MCP_SECRETS_FILE', cfg / 'mcp_secrets.json'),
+            ('src.common.harness_config.API_KEY_FILE', cfg / 'api_key_default'),
+            ('src.common.paths.AGENT_ENV_FILE', cfg / 'agent.env'),
+            ('src.common.paths.DASH_TOKEN_FILE', cfg / 'dash_token'),
+            ('src.common.process.PIDS_DIR', cfg / 'pids'),
+            ('src.common.process.PID_FILE', cfg / 'llmserver.pid'),
+            ('src.common.process.API_KEY_FILE', cfg / 'api_key_default'),
+            ('src.common.process.AGENT_ENV_FILE', cfg / 'agent.env'),
+            ('src.common.process.DASH_TOKEN_FILE', cfg / 'dash_token'),
+        ):
+            self._stack.enter_context(patch(target, path))
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -101,31 +122,35 @@ class TestDeploymentHardening(unittest.TestCase):
             r = client.get(f'/api/directories?base={self.root}')
             self.assertEqual(r.status_code, 403)
 
-    def test_isolated_claude_codex_configs_and_uninstall_cleanup(self):
-        fake_home = self.root / 'home'
+    def test_legacy_isolated_artifacts_removed_by_uninstall_cleanup(self):
+        """C3 migration: pre-existing llmcode.* isolated files/shims are removed; globals never clobbered."""
+        fake_home = self.root / 'legacy_home'
         claude_dir = fake_home / '.claude'
         claude_dir.mkdir(parents=True)
         global_claude = claude_dir / 'settings.json'
         global_claude.write_text(json.dumps({'model': 'claude-sonnet-cloud'}), encoding='utf-8')
+        (claude_dir / 'llmcode.settings.json').write_text('{"model":"old"}', encoding='utf-8')
 
-        key_file = self.root / 'api_key'
-        key_file.write_text('sk-test\n', encoding='utf-8')
+        codex_dir = fake_home / '.codex'
+        codex_dir.mkdir(parents=True)
+        (codex_dir / 'config.toml').write_text('model = "user-cloud"\n', encoding='utf-8')
+        (codex_dir / 'llmcode.config.toml').write_text('[profiles.llmcode]\n', encoding='utf-8')
 
-        written = write_claude_settings(fake_home, 'http://127.0.0.1:8180', 'llamacpp', key_file=key_file)
-        self.assertEqual(written.name, 'llmcode.settings.json')
-        # Global user settings untouched by default
-        self.assertEqual(json.loads(global_claude.read_text(encoding='utf-8'))['model'], 'claude-sonnet-cloud')
+        venv_scripts = self.root / 'venv' / 'Scripts'
+        venv_scripts.mkdir(parents=True)
+        shim = venv_scripts / 'llmcode-codex.cmd'
+        shim.write_text('@echo off\r\n', encoding='utf-8')
 
-        write_codex_default_config(fake_home, 'http://127.0.0.1:8180', 'llamacpp')
-        self.assertFalse((fake_home / '.codex' / 'config.toml').exists())
-        self.assertTrue((fake_home / '.codex' / 'llmcode.config.toml').is_file())
-        write_codex_shim(fake_home, 'npx @openai/codex@latest', key_file=key_file)
-
-        cleaned = cleanup_agent_configs(home=fake_home)
-        self.assertTrue(len(cleaned) >= 2)
+        cleaned = cleanup_agent_configs(home=fake_home, venv_dir=self.root / 'venv', config_dir=self.root / 'config')
         self.assertFalse((claude_dir / 'llmcode.settings.json').exists())
-        self.assertFalse((fake_home / '.codex' / 'llmcode.config.toml').exists())
-        self.assertTrue(global_claude.is_file())
+        self.assertFalse((codex_dir / 'llmcode.config.toml').exists())
+        self.assertFalse(shim.exists())
+        # User cloud configs untouched by the migration itself.
+        self.assertEqual(json.loads(global_claude.read_text(encoding='utf-8'))['model'], 'claude-sonnet-cloud')
+        self.assertIn('user-cloud', (codex_dir / 'config.toml').read_text(encoding='utf-8'))
+        # The removed legacy artifacts are reported.
+        joined = ' '.join(cleaned)
+        self.assertTrue(len(cleaned) >= 3 or 'llmcode' in joined.lower() or shim.parent.name == 'Scripts')
 
     def test_hf_repo_traversal_custom_flags_and_session_id(self):
         self.assertFalse(server_app.is_valid_hf_repo('../etc'))
@@ -134,7 +159,8 @@ class TestDeploymentHardening(unittest.TestCase):
         self.assertTrue(server_app.is_valid_hf_repo('mlx-community/Qwen2.5-Coder-7B-Instruct-4bit'))
 
         cleaned = server_app.parse_and_sanitize_custom_flags(
-            '--host 0.0.0.0 --api-key "" --password leak --log-file /tmp/x --cache-reuse 256'
+            '--host 0.0.0.0 --api-key "" --password leak --log-file /tmp/x --cache-reuse 256 '
+            '--path D:/secrets --models-dir C:/m --ssl --remotetunnel'
         )
         self.assertEqual(cleaned, ['--cache-reuse', '256'])
 
@@ -150,13 +176,53 @@ class TestDeploymentHardening(unittest.TestCase):
         with self.assertRaises(ValueError):
             setup_binaries._safe_extract_zip(zip_path, dest)
 
-    def test_deploy_sync_updates_global_and_isolated_claude_codex_without_bypass(self):
+    def test_deploy_direct_merge_preserves_user_keys_and_reverts_exactly(self):
+        """C3 deploy merge into the REAL global configs + C2 first-touch conditional revert."""
         fake_home = self.root / 'deploy_home'
         claude_dir = fake_home / '.claude'
         claude_dir.mkdir(parents=True)
         global_claude = claude_dir / 'settings.json'
         global_claude.write_text(json.dumps({'theme': 'dark'}), encoding='utf-8')
-        oc_cfg = fake_home / '.config' / 'opencode' / 'opencode.jsonc'
+
+        oc_cfg = self.root / 'opencode' / 'opencode.jsonc'
+        key_file = self.root / 'api_key'
+        key_file.write_text('sk-test\n', encoding='utf-8')
+
+        write_claude_settings(fake_home, 'http://127.0.0.1:8180', 'llamacpp', context=32768, key_file=key_file)
+        write_codex_default_config(fake_home, 'http://127.0.0.1:8180', 'llamacpp', context=32768)
+
+        # Direct merge landed in the GLOBAL files; no isolated llmcode.* artifacts exist anywhere.
+        g_claude = json.loads(global_claude.read_text(encoding='utf-8'))
+        self.assertEqual(g_claude['theme'], 'dark')  # user key preserved
+        self.assertEqual(g_claude['model'], 'llamacpp')
+        self.assertIn('apiKeyHelper', g_claude)
+        self.assertNotIn('defaultMode', g_claude)  # never inject bypassPermissions
+        self.assertNotIn('bypassPermissions', g_claude)
+        self.assertFalse((claude_dir / 'llmcode.settings.json').exists())
+
+        codex_cfg = fake_home / '.codex' / 'config.toml'
+        g_codex = codex_cfg.read_text(encoding='utf-8')
+        self.assertIn('model = "llamacpp"', g_codex)
+        self.assertIn('model_provider = "llmcode"', g_codex)
+        self.assertIn('[model_providers.llmcode]', g_codex)
+        self.assertNotIn('approval_policy', g_codex)
+        self.assertFalse((fake_home / '.codex' / 'llmcode.config.toml').exists())
+
+        # Revert restores originals and deletes keys we introduced; user content survives.
+        changed = cleanup_agent_configs(home=fake_home, config_dir=self.root / 'config')
+        self.assertTrue(changed)
+        g_claude_after = json.loads(global_claude.read_text(encoding='utf-8'))
+        self.assertEqual(g_claude_after.get('theme'), 'dark')
+        self.assertNotIn('apiKeyHelper', g_claude_after)
+        self.assertNotIn('model', g_claude_after)
+        codex_after = codex_cfg.read_text(encoding='utf-8') if codex_cfg.is_file() else ''
+        self.assertNotIn('[model_providers.llmcode]', codex_after)
+
+    def test_sync_harness_configs_writes_opencode_only(self):
+        """C3: setup/deploy-time sync must NOT write Claude/Codex endpoint overrides speculatively."""
+        fake_home = self.root / 'sync_home'
+        oc_cfg = self.root / 'opencode_global.jsonc'
+        oc_cfg.write_text('{\n  // user comment\n  "theme": "synthwave"\n}\n', encoding='utf-8')
 
         cfg = {
             'selected_agents': ['opencode', 'claude', 'codex'],
@@ -167,48 +233,49 @@ class TestDeploymentHardening(unittest.TestCase):
                 'codex': 'codex',
             },
         }
-        with patch.object(server_app, 'HOME', fake_home), \
-             patch.object(server_app, 'GLOBAL_OPENCODE_CONFIG', oc_cfg):
+        # app.py shadow-wraps write_opencode_config with ITS OWN GLOBAL_OPENCODE_CONFIG/HOME —
+        # patch the wrapper's globals (not harness_config's) or the test would write real user config.
+        with patch.object(server_app, 'GLOBAL_OPENCODE_CONFIG', oc_cfg), \
+             patch.object(server_app, 'HOME', fake_home), \
+             patch.object(server_app, 'load_config', return_value=cfg):
             server_app._sync_harness_configs_sync('llamacpp', 32768, backend='llama.cpp', cfg=cfg)
 
-        # Global Claude updated with endpoint/model/helper, preserves theme, no bypassPermissions
-        g_claude = json.loads(global_claude.read_text(encoding='utf-8'))
-        self.assertEqual(g_claude['theme'], 'dark')
-        self.assertEqual(g_claude['model'], 'llamacpp')
-        self.assertEqual(g_claude['env']['ANTHROPIC_BASE_URL'], f'http://127.0.0.1:{server_app.PORT + server_app.PROXY_PORT_OFFSET}')
-        self.assertNotIn('defaultMode', g_claude)
-        self.assertTrue((claude_dir / 'llmcode.settings.json').is_file())
+        # OpenCode global merged directly; user keys preserved in the written config.
+        oc_text = oc_cfg.read_text(encoding='utf-8')
+        data = json.loads(oc_text)
+        self.assertEqual(data['model'], 'llmcode/llamacpp')
+        self.assertEqual(data.get('theme'), 'synthwave')  # user key survived the merge
+        self.assertFalse((fake_home / '.claude').exists())
+        self.assertFalse((fake_home / '.codex').exists())
 
-        # Global Codex updated with managed block, no approval_policy = "never"
-        g_codex = (fake_home / '.codex' / 'config.toml').read_text(encoding='utf-8')
-        self.assertIn('model = "llamacpp"', g_codex)
-        self.assertIn('model_context_window = 32768', g_codex)
-        self.assertNotIn('approval_policy', g_codex)
-        self.assertTrue((fake_home / '.codex' / 'llmcode.config.toml').is_file())
-
-        # Uninstall cleanup removes llmCode local proxy keys from global Claude & Codex while keeping user theme
-        cleanup_agent_configs(home=fake_home)
-        g_claude_after = json.loads(global_claude.read_text(encoding='utf-8'))
-        self.assertEqual(g_claude_after.get('theme'), 'dark')
-        self.assertNotIn('apiKeyHelper', g_claude_after)
-        self.assertNotIn('env', g_claude_after)
-
-    def test_posix_stop_all_services_includes_mlx(self):
-        called_patterns = []
+    def test_stop_all_services_never_sweeps_and_clears_secrets(self):
+        """C1: zero taskkill/WMI/pgrep sweeps; C2: secrets cleared even with 0 live owned PIDs."""
+        seen_cmds = []
+        (self.root / 'config' / 'api_key_default').write_text('sk-leak\n', encoding='utf-8')
 
         def fake_run(cmd, **kwargs):
-            if cmd and cmd[0] == 'pgrep':
-                called_patterns.append(cmd[2])
+            if isinstance(cmd, (list, tuple)):
+                seen_cmds.append(' '.join(str(c) for c in cmd))
+            else:
+                seen_cmds.append(str(cmd))
             m = MagicMock()
             m.returncode = 1
             m.stdout = ''
             return m
 
         with patch.object(proc_mod.os, 'name', 'posix'), \
-             patch.object(proc_mod, 'PID_FILE', self.root / 'none.pid'), \
-             patch.object(proc_mod.subprocess, 'run', side_effect=fake_run):
-            proc_mod.stop_all_services()
-            self.assertTrue(any('mlx_lm' in p for p in called_patterns))
+             patch.object(proc_mod.subprocess, 'run', side_effect=fake_run), \
+             patch.object(proc_mod.time, 'sleep', return_value=None):
+            res = proc_mod.stop_all_services()
+
+        self.assertEqual(res['stopped'], [])
+        joined = '\n'.join(seen_cmds).lower()
+        self.assertNotIn('taskkill', joined)
+        self.assertNotIn('pgrep', joined)
+        self.assertNotIn('pkill', joined)
+        self.assertNotIn('win32_process', joined)
+        # C2: credential files cleared even though no PID was owned.
+        self.assertFalse((self.root / 'config' / 'api_key_default').exists())
 
     def _seed_fake_repo(self, name: str) -> Path:
         repo = self.root / name

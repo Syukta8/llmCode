@@ -5,6 +5,7 @@ prerequisite verifier, source compiler for backend engines (llama.cpp, koboldcpp
 venv-scoped CLI coding agent installer (opencode, claude, codex),
 and full uninstaller (`--uninstall`) across Windows, Linux, and macOS.
 """
+import getpass
 import json
 import os
 import platform
@@ -1824,10 +1825,10 @@ def setup_mcp_servers(non_interactive: bool = False) -> Dict[str, Any]:
     from src.common.harness_config import (
         DEFAULT_MCP_CATALOG,
         write_claude_mcp_config,
-        write_codex_profile,
-        write_opencode_config,
+        write_codex_mcp_config,
+        write_opencode_mcp_config,
     )
-    from src.common.paths import load_config
+    from src.common.paths import MCP_SECRETS_FILE, load_config, save_config, write_secret
 
     print("\n=== Model Context Protocol (MCP) Servers Setup (Optional) ===")
     print("MCP servers give your coding agents (OpenCode, Claude Code, Codex) tools for")
@@ -1902,7 +1903,8 @@ def setup_mcp_servers(non_interactive: bool = False) -> Dict[str, Any]:
                 spec = DEFAULT_MCP_CATALOG[k]
                 env_var = spec.get('env_var', '')
                 try:
-                    val = input(f"Enter API key for {k} (or press Enter to set via ${env_var} later, or 'skip'): ").strip()
+                    # P1-6: hidden input — API keys must not echo to terminal/scrollback.
+                    val = getpass.getpass(f"Enter API key for {k} (input hidden; press Enter to set via ${env_var} later, or 'skip'): ").strip()
                 except (EOFError, KeyboardInterrupt):
                     val = 'skip'
                 if val.lower() != 'skip':
@@ -1914,41 +1916,55 @@ def setup_mcp_servers(non_interactive: bool = False) -> Dict[str, Any]:
                         entry['env'] = {env_var: val}
                     selected_servers[k] = entry
 
-    cfg_file = REPO_ROOT / 'config' / 'config.json'
-    if cfg_file.is_file():
+    # P1-6: persist via save_config() even when config.json does not exist yet, and strip env
+    # secrets out of the JSON into write_secret()-protected mcp_secrets.json (re-hydrated by
+    # get_configured_mcp_servers()). selected_servers keeps its in-memory `env` for this run's
+    # harness sync; only the persisted copy is secret-free.
+    persist_servers: Dict[str, Dict[str, Any]] = {}
+    stripped_secrets: Dict[str, Dict[str, str]] = {}
+    for name, entry in selected_servers.items():
+        vv = dict(entry)
+        env_vals = vv.pop('env', None)
+        if isinstance(env_vals, dict):
+            safe_env = {ek: ev for ek, ev in env_vals.items() if ev}
+            if safe_env:
+                stripped_secrets[name] = safe_env
+        persist_servers[name] = vv
+    cfg_obj = load_config()
+    cfg_obj['mcp'] = {
+        'enabled_servers': list(persist_servers.keys()),
+        'servers': persist_servers,
+    }
+    save_config(cfg_obj)
+    if stripped_secrets:
         try:
-            cfg_obj = json.loads(cfg_file.read_text(encoding='utf-8'))
-        except Exception:
-            cfg_obj = {}
-        cfg_obj['mcp'] = {
-            'enabled_servers': list(selected_servers.keys()),
-            'servers': selected_servers,
-        }
-        cfg_file.write_text(json.dumps(cfg_obj, indent=2) + '\n', encoding='utf-8')
-
-    alias = 'llamacpp'
-    port = 8080
-    context = 16384
-    try:
-        cfg = load_config()
-        alias = cfg.get('settings', {}).get('last_alias') or alias
-        port = int(cfg.get('settings', {}).get('server_port') or port)
-        context = int(cfg.get('settings', {}).get('last_context') or context)
-    except Exception:
-        pass
+            existing: Dict[str, Any] = {}
+            if MCP_SECRETS_FILE.is_file():
+                loaded = json.loads(MCP_SECRETS_FILE.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            for name, env_map in stripped_secrets.items():
+                merged = dict(existing.get(name) or {})
+                merged.update(env_map)
+                existing[name] = merged
+            write_secret(MCP_SECRETS_FILE, json.dumps(existing, indent=2))
+        except Exception as exc:
+            print(f"WARNING: could not persist MCP secrets to '{MCP_SECRETS_FILE}': {exc}", file=sys.stderr)
 
     if any(spec.get('command') == 'uvx' for spec in selected_servers.values()):
         _ensure_uv_available(non_interactive=non_interactive)
 
     user_home = Path.home()
-    base_url = f'http://127.0.0.1:{port}'
 
     from src.common.paths import get_selected_agents
     selected = get_selected_agents()
+    # C3: setup/check-update syncs MCP server entries ONLY — endpoint/model/provider keys are
+    # written by the deploy-time direct merge (write_claude_settings / write_codex_default_config)
+    # and reverted on stop. Never write local overrides here; never create llmcode.* shims/profiles.
     if 'opencode' in selected:
-        write_opencode_config(REPO_ROOT, alias, port, context_limit=context, mcp_servers=selected_servers)
+        write_opencode_mcp_config(home=user_home, mcp_servers=selected_servers)
     if 'codex' in selected:
-        write_codex_profile(user_home, base_url, alias, context=context, mcp_servers=selected_servers)
+        write_codex_mcp_config(user_home, mcp_servers=selected_servers)
     if 'claude' in selected:
         write_claude_mcp_config(user_home, mcp_servers=selected_servers)
 
@@ -2058,8 +2074,9 @@ def setup_opencode_orchestrator():
 
 def setup_agent_configs(home: Optional[Path] = None, port: int = 8080, non_interactive: bool = False) -> Dict[str, Path]:
     """
-    Configures selected harnesses (Claude Code `~/.claude/settings.json` and Codex `~/.codex/config.toml` & `llmcode.config.toml`)
-    with model=llamacpp, bypassPermissions, apiKeyHelper / shim, and llmdash context size.
+    C3 harness sync at setup/check-update time: MCP server entries ONLY in `~/.claude.json` and
+    Codex config, plus removal of legacy isolated llmCode files/shims. Endpoint/model overrides are
+    deliberately written at deploy time via direct merge into the user's real global configs.
     """
     from src.common.harness_config import setup_all_agent_configs
     from src.common.paths import get_selected_agents
@@ -2070,17 +2087,13 @@ def setup_agent_configs(home: Optional[Path] = None, port: int = 8080, non_inter
         return {}
     try:
         written = setup_all_agent_configs(home=home, port=port, non_interactive=non_interactive, selected_agents=selected)
-        if 'claude' in written:
-            print(f"  ✓ Claude Code settings : {written.get('claude')} (model=llamacpp, apiKeyHelper, bypassPermissions)")
-        if 'codex_profile' in written:
-            print(f"  ✓ Codex profile        : {written.get('codex_profile')} (model=llamacpp, approval_policy=never)")
-        if 'codex_config' in written:
-            print(f"  ✓ Codex default config : {written.get('codex_config')}")
-        if 'codex_shim' in written:
-            print(f"  ✓ Codex wrapper shim   : {written.get('codex_shim')} (external terminal key injection)")
+        if 'claude_mcp' in written:
+            print(f"  ✓ Claude MCP sync      : {written.get('claude_mcp')}")
+        if 'codex_mcp' in written:
+            print(f"  ✓ Codex MCP sync       : {written.get('codex_mcp')} (endpoint/model merged at deploy time)")
         return written
     except Exception as e:
-        print(f"  Warning: failed to configure agent profiles: {e}")
+        print(f"  Warning: failed to configure agent MCP servers: {e}")
         return {}
 
 
@@ -2191,12 +2204,19 @@ def uninstall_all(
     if root == REPO_ROOT:
         stop_all_services()
 
-    # 0. Clean up llmCode-managed harness shims and isolated configs without breaking user cloud CLIs
+    # 0. Clean up llmCode-managed harness configs without breaking user cloud CLIs (C2/C3).
+    # config_dir is passed explicitly so first-touch revert state (harness_state.json) is found
+    # even when the repo has moved; failures are logged, never silently swallowed.
     try:
         from src.common.harness_config import cleanup_agent_configs
-        cleanup_agent_configs(venv_dir=root / 'src' / 'LLMServer' / '.venv')
-    except Exception:
-        pass
+        cleaned = cleanup_agent_configs(
+            venv_dir=root / 'src' / 'LLMServer' / '.venv',
+            config_dir=root / 'config',
+        )
+        if cleaned:
+            print(f"Reverted/removed harness config entries: {', '.join(cleaned)}")
+    except Exception as exc:
+        print(f"WARNING: harness config cleanup failed during uninstall: {exc}", file=sys.stderr)
 
     # 1. Remove virtualenv and engine source directories
     dirs_to_remove = [
@@ -2242,8 +2262,8 @@ def uninstall_all(
 
 def main(non_interactive: bool = False, uninstall: bool = False, remove_models: bool = False):
     if uninstall:
-        uninstall_all(non_interactive=non_interactive, remove_models=remove_models)
-        return
+        # Propagate the uninstaller's return code so __main__ can exit non-zero on failure.
+        return uninstall_all(non_interactive=non_interactive, remove_models=remove_models)
 
     # 1. Scan hardware and available packages upfront and write config/hardware.json
     hw = scan_and_save_hardware()

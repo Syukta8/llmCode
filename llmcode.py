@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -27,6 +28,7 @@ from src.common.paths import (
     API_KEY_FILE,
     CONFIG_FILE,
     DAEMON_LOG_FILE,
+    DASH_TOKEN_FILE,
     DEPLOY_STATE_FILE,
     LOG_FILE,
     MODEL_DIR,
@@ -39,9 +41,13 @@ from src.common.paths import (
     get_ollama_binary,
     is_apple_silicon,
     sync_config,
+    write_secret,
 )
 from src.common.process import (
+    clear_role_pid,
     is_pid_alive,
+    register_role_pid,
+    role_running,
     spawn_in_terminal,
     stop_all_services,
 )
@@ -304,14 +310,8 @@ def cmd_check_update(args):
                 print("Skipping engine update.")
 
     if 'restart_dashboard' in steps:
-        # Check if services are currently running
-        is_running = False
-        if PID_FILE.is_file():
-            try:
-                pid = int(PID_FILE.read_text(encoding='utf-8').strip())
-                is_running = is_pid_alive(pid)
-            except Exception:
-                pass
+        # C1/P0-1: dash liveness comes from the per-role PID registry (pid + create_time verified).
+        is_running = role_running('dash')
 
         if is_running:
             print("\n[Step: restart_dashboard] Server or common modules changed and dashboard daemon is active.")
@@ -323,7 +323,8 @@ def cmd_check_update(args):
                 print("Restarting dashboard daemon...")
                 cmd_stop(args)
                 time.sleep(1)
-                cmd_dash(args)
+                # P0-4: check-update's parser lacks dash attrs; supply a defensive Namespace (port 0 -> falls back to configured dash_port).
+                cmd_dash(argparse.Namespace(port=0, host='127.0.0.1', daemon=True, no_browser=True))
             else:
                 print("Dashboard restart skipped. Changes will take effect on next launch.")
 
@@ -336,34 +337,11 @@ def cmd_check_update(args):
     return 0
 
 
-_CLI_FORBIDDEN_FLAGS = {
-    '--host', '-h', '--port', '--api-key', '--api-key-file',
-    '--password', '--log-file', '--slot-save-path',
-}
-
-
-def _parse_safe_custom_flags(raw: str):
-    """Splits custom_flags with shlex and strips security-sensitive flag overrides."""
-    if not raw or not raw.strip():
-        return []
-    try:
-        tokens = shlex.split(raw)
-    except ValueError:
-        tokens = raw.split()
-    out = []
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        low = tok.lower()
-        if low in _CLI_FORBIDDEN_FLAGS:
-            i += 2 if (i + 1 < len(tokens) and not tokens[i + 1].startswith('-')) else 1
-            continue
-        if any(low.startswith(f + '=') for f in _CLI_FORBIDDEN_FLAGS):
-            i += 1
-            continue
-        out.append(tok)
-        i += 1
-    return out
+from src.common.binary_flags import (  # noqa: E402  (P0-9: single centralized blocklist/sanitizer, re-exported here)
+    FORBIDDEN_CUSTOM_FLAGS as _CLI_FORBIDDEN_FLAGS,
+    get_binary_supported_flags,
+    parse_and_sanitize_custom_flags as _parse_safe_custom_flags,
+)
 
 
 def _is_valid_hf_repo(repo: str) -> bool:
@@ -512,6 +490,21 @@ def _find_sibling_dspark(model_path: Path):
     return None
 
 
+_SPLIT_GGUF_RE = re.compile(r'^(?P<prefix>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$')
+
+
+def _is_split_shard_extra(name: str) -> bool:
+    """True for shards 2..N of a strictly-numbered split GGUF set (shard 1 stays launchable)."""
+    m = _SPLIT_GGUF_RE.match(name or '')
+    return bool(m and 1 < int(m.group('idx')) <= int(m.group('total')))
+
+
+def _is_mtp_sidecar_file(name: str) -> bool:
+    """True for `mtp-*.gguf` MTP weight sidecars that are never standalone launch targets."""
+    low = (name or '').lower()
+    return low.startswith('mtp-') and low.endswith('.gguf')
+
+
 def _is_ple_sidecar_name(name: str) -> bool:
     """Return True if filename matches a standalone Engram/PLE sidecar (.gguf or .gguf_file)."""
     low = name.lower()
@@ -620,6 +613,9 @@ def cmd_serve(args):
         if 'mmproj' not in p.name.lower()
         and not p.name.lower().startswith('dspark-')
         and not _is_ple_sidecar_name(p.name)
+        # P0-5: split shards >1 and MTP sidecars are never standalone launch targets.
+        and not _is_split_shard_extra(p.name)
+        and not _is_mtp_sidecar_file(p.name)
     ]
     model_file = None
     if args.model:
@@ -678,15 +674,25 @@ def cmd_serve(args):
             cmd += ['--mmproj', str(sibling_mmproj)]
 
     ple_mode = getattr(args, 'ple_mode', 'auto') or 'auto'
+    sibling_ple = None
     if ple_mode == 'auto' and not _has_cli_flag(raw_extra, '--ple') and not _has_cli_flag(raw_extra, '--shard'):
         sibling_ple = _find_sibling_ple(model_file)
-        if sibling_ple:
-            cmd += ['--ple', str(sibling_ple)]
+    ple_active = bool(sibling_ple)
+
+    # P0-6 fail CLOSED: fork-only flags (--ple / --lazy-mode / -ot per_layer_token_embd=CPU) are emitted
+    # only when the binary's own --help positively confirms support; a failed/empty probe emits nothing.
+    supported = get_binary_supported_flags(llama_bin)
+    if ple_active and '--ple' in supported:
+        cmd += ['--ple', str(sibling_ple)]
+    elif ple_active:
+        print(f"Notice: {llama_bin.name} does not advertise --ple; skipping Engram sidecar (fail-closed).")
 
     lazy_mode = getattr(args, 'lazy_mode', 'auto') or 'auto'
-    if not _has_cli_flag(raw_extra, '--lazy-mode') and not _has_cli_flag(raw_extra, '-lzm'):
+    # Lazy CPU tensor offload only matters while PLE is active or explicitly requested on.
+    lazy_wanted = ple_active or lazy_mode == 'on'
+    if lazy_wanted and '--lazy-mode' in supported and not _has_cli_flag(raw_extra, '--lazy-mode') and not _has_cli_flag(raw_extra, '-lzm'):
         cmd += ['--lazy-mode', lazy_mode]
-    if lazy_mode in ('auto', 'on') and not any('per_layer_token_embd' in a for a in raw_extra):
+    if lazy_wanted and not any('per_layer_token_embd' in a for a in raw_extra) and ('-ot' in supported or '--override-tensor' in supported):
         cmd += ['-ot', 'per_layer_token_embd=CPU']
 
     spec_mode = getattr(args, 'spec_mode', 'auto') or 'auto'
@@ -731,36 +737,92 @@ def cmd_serve(args):
     bin_parent = str(llama_bin.resolve().parent)
     env = build_binary_env(llama_bin)
 
+    # P0-1/C1: run the engine via Popen and register ownership (pid, create_time) so every stop path can
+    # verify it before signalling; C2 finally-block tears down proxy + harness overrides on exit.
+    from src.common.process import kill_process_tree
+    proc = None
     try:
-        subprocess.run(cmd, cwd=bin_parent, env=env)
-    except KeyboardInterrupt:
-        print("\nServer stopped.")
-    return 0
+        proc = subprocess.Popen(cmd, cwd=bin_parent, env=env)
+        register_role_pid('engine', proc.pid, exe=str(llama_bin), port=int(getattr(args, 'port', 0) or 8080), host=host)
+        try:
+            rc = proc.wait()
+        except KeyboardInterrupt:
+            print("\nServer stopped.")
+            if proc.poll() is None:
+                kill_process_tree(proc.pid)
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+        return 0
+    finally:
+        clear_role_pid('engine')
+        try:
+            from src.common.endpoint import stop_litellm_proxy
+            stop_litellm_proxy()
+        except Exception:
+            pass
+        if not role_running('dash'):
+            try:
+                from src.common.harness_config import revert_harness_configs
+                changed = revert_harness_configs(Path.home())
+                if changed:
+                    print(f"Reverted harness configs: {', '.join(changed)}")
+            except Exception as exc:
+                print(f"Warning: harness config revert failed: {exc}")
 
 
 def cmd_dash(args):
     """Launch the Web Dashboard (FastAPI server on port 7860) in foreground or background daemon mode."""
     cfg = sync_config()
-    port = args.port or cfg.get('settings', {}).get('dash_port', 7860)
-    host = getattr(args, "host", "127.0.0.1")
+    # P0-4: defensive getattr - callers like cmd_check_update pass minimal Namespaces.
+    port = int(getattr(args, 'port', 0) or 0) or int(cfg.get('settings', {}).get('dash_port', 7860))
+    host = getattr(args, "host", None) or "127.0.0.1"
+    no_browser = bool(getattr(args, 'no_browser', False))
+
+    # P0-8: non-loopback binds require a dashboard session token (X-LLMCode-Token). Generate once and
+    # persist to config/dash_token so CLI tools (stop/sequence) can authenticate; print on stdout ONLY.
+    dash_token = ''
     if host not in ('127.0.0.1', 'localhost'):
-        print(f"WARNING: Binding dashboard to '{host}' exposes dashboard controls without authentication. Restrict access or use a firewall.")
+        env_tok = os.environ.get('LLMCODE_DASH_TOKEN') or ''
+        if env_tok:
+            dash_token = env_tok.strip()
+        elif DASH_TOKEN_FILE.is_file():
+            try:
+                dash_token = DASH_TOKEN_FILE.read_text(encoding='utf-8').strip()
+            except Exception:
+                dash_token = ''
+        if not dash_token:
+            dash_token = secrets.token_urlsafe(24)
+        try:
+            write_secret(DASH_TOKEN_FILE, dash_token)
+        except Exception as exc:
+            print(f"Warning: could not persist dashboard token to {DASH_TOKEN_FILE}: {exc}")
+        print(f"Dashboard token (send as X-LLMCode-Token header or ?token= in browser): {dash_token}")
+
+    if host not in ('127.0.0.1', 'localhost'):
+        print(f"Notice: Binding dashboard to '{host}' - API access requires the session token above. Restrict with a firewall if possible.")
     url = f"http://{'127.0.0.1' if host == '0.0.0.0' else host}:{port}"
 
-    # Check if already running
+    # Check if already running (C1/P0-1: registry ownership first, then port health probe)
+    if role_running('dash'):
+        print(f"llm-dash already running at {url}")
+        if not no_browser:
+            _open_browser(url)
+        return 0
     if PID_FILE.is_file():
         try:
             old_pid = int(PID_FILE.read_text(encoding='utf-8').strip())
             if is_pid_alive(old_pid) and _is_dash_healthy(port):
                 print(f"llm-dash already running (PID {old_pid}) at {url}")
-                if not args.no_browser:
+                if not no_browser:
                     _open_browser(url)
                 return 0
         except Exception:
             pass
     if _is_dash_healthy(port):
         print(f"llm-dash already running at {url}")
-        if not args.no_browser:
+        if not no_browser:
             _open_browser(url)
         return 0
 
@@ -773,8 +835,12 @@ def cmd_dash(args):
         '--port', str(port),
     ]
 
-    dash_env = {**os.environ, 'LLMCODE_DASH_HOST': host}
-    if args.daemon:
+    # P0-1/P0-8: pass the bound port and session token to the dashboard process environment.
+    dash_env = {**os.environ, 'LLMCODE_DASH_HOST': host, 'LLMCODE_DASH_PORT': str(port)}
+    if dash_token:
+        dash_env['LLMCODE_DASH_TOKEN'] = dash_token
+    daemon_mode = bool(getattr(args, 'daemon', False))
+    if daemon_mode:
         DAEMON_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         popen_kwargs = {
             'stdin': subprocess.DEVNULL,
@@ -792,6 +858,8 @@ def cmd_dash(args):
             proc = subprocess.Popen(cmd, stdout=log_f, **popen_kwargs)
         PID_FILE.parent.mkdir(parents=True, exist_ok=True)
         PID_FILE.write_text(f"{proc.pid}\n", encoding='utf-8')
+        # C1/P0-1: registry entry covers the startup window before app._lifespan registers 'dash' itself.
+        register_role_pid('dash_launcher', proc.pid, exe=str(cmd[0]), port=port, host=host)
         print(f"Started llm-dash daemon (PID {proc.pid}) on {url}")
 
         # Wait up to 10s for health check
@@ -801,11 +869,11 @@ def cmd_dash(args):
                 break
             time.sleep(0.5)
 
-        if not args.no_browser:
+        if not no_browser:
             _open_browser(url)
         return 0
     else:
-        if not args.no_browser:
+        if not no_browser:
             _open_browser(url)
         print(f"Starting dashboard at {url} ...")
         try:
@@ -852,8 +920,6 @@ def cmd_harness(args):
         write_claude_settings,
         write_claude_mcp_config,
         write_codex_default_config,
-        write_codex_profile,
-        write_codex_shim,
         write_opencode_config,
     )
     from src.common.endpoint import resolve_base_url
@@ -887,7 +953,6 @@ def cmd_harness(args):
             base_url,
             restore=restore,
             session_id=session_id,
-            settings_file=Path.home() / '.claude' / 'llmcode.settings.json',
         )
 
     elif harness_id == 'codex':
@@ -895,9 +960,10 @@ def cmd_harness(args):
         warn = context_warning('codex', context)
         if warn:
             print(f"Warning: {warn}")
-        write_codex_profile(Path.home(), base_url, alias, context=context)
+        # C3: direct merge into ~/.codex/config.toml root keys + [model_providers.llmcode]; the spawned
+        # terminal exports LLMCODE_API_KEY from config/api_key, and external Codex sessions can source
+        # config/agent.env (or rerun `llmcode codex`) to get the same credential.
         write_codex_default_config(Path.home(), base_url, alias, context=context)
-        write_codex_shim(Path.home(), agent_bin, venv_dir=REPO_ROOT / 'src' / 'LLMServer' / '.venv')
         cmd = build_launch_command('codex', agent_bin, alias, base_url, restore=restore, session_id=session_id)
 
     label = HARNESSES.get(harness_id, None)
@@ -924,11 +990,21 @@ def cmd_sequence(args):
         'timeout_sec': args.timeout,
     }
     url = f"http://127.0.0.1:{dash_port}/api/sequence/run"
+    # P0-8: non-loopback dashboards require the session token; prefer env, then config/dash_token.
+    headers = {'Content-Type': 'application/json', 'User-Agent': 'llmCode-CLI/1.0'}
+    tok = (os.environ.get('LLMCODE_DASH_TOKEN') or '').strip()
+    if not tok and DASH_TOKEN_FILE.is_file():
+        try:
+            tok = DASH_TOKEN_FILE.read_text(encoding='utf-8').strip()
+        except Exception:
+            tok = ''
+    if tok:
+        headers['X-LLMCode-Token'] = tok
     try:
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode('utf-8'),
-            headers={'Content-Type': 'application/json', 'User-Agent': 'llmCode-CLI/1.0'},
+            headers=headers,
             method='POST',
         )
         with urllib.request.urlopen(req, timeout=args.timeout + 10) as resp:

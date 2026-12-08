@@ -17,6 +17,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.common.paths import (
     API_KEY_FILE,
     AGENT_ENV_FILE,
+    DASH_TOKEN_FILE,
     CONFIG_DIR as STORE,
     CONFIG_FILE,
     DAEMON_LOG_FILE,
@@ -39,7 +40,8 @@ from src.common.paths import (
     sync_config,
     write_secret,
 )
-from src.common.process import detect_terminal, spawn_in_terminal, kill_process_tree
+from src.common.binary_flags import FORBIDDEN_CUSTOM_FLAGS, get_binary_supported_flags, parse_and_sanitize_custom_flags, serialize_flags  # noqa: F401 (re-exported for llmcode.py parity + tests)
+from src.common.process import detect_terminal, spawn_in_terminal, kill_process_tree, register_role_pid, clear_role_pid, role_running
 from src.common.ssl_utils import get_ssl_context
 from src.common.rag import (
     RAG_CONTEXT_FILE,
@@ -58,14 +60,14 @@ from src.common.harness import (
 from src.common.harness_config import (
     GLOBAL_OPENCODE_CONFIG,
     write_opencode_config as _write_opencode_config,
-    write_codex_profile,
     write_codex_default_config,
-    write_codex_shim,
     write_claude_settings,
     write_claude_mcp_config,
     get_configured_mcp_servers,
     DEFAULT_MCP_CATALOG,
     DEFAULT_MCP_SERVERS,
+    load_harness_state,
+    revert_harness_configs,
 )
 from src.common.endpoint import PROXY_PORT_OFFSET, ensure_litellm_proxy, resolve_base_url, stop_litellm_proxy, proxy_status
 
@@ -87,9 +89,6 @@ harness_procs: Dict[str, List[Dict[str, Any]]] = {
 }
 opencode_proc = None
 opencode_procs: List[Dict[str, Any]] = harness_procs['opencode']
-_binary_flags_cache: Dict[str, Tuple[float, Set[str]]] = {}
-
-
 def _prune_agent_procs(proc_list: List[Dict[str, Any]], legacy_proc: Any = None) -> List[Dict[str, Any]]:
     """Filters active agent processes whose Popen handles are still alive."""
     alive_list: List[Dict[str, Any]] = []
@@ -108,33 +107,6 @@ def _prune_agent_procs(proc_list: List[Dict[str, Any]], legacy_proc: Any = None)
             'started_at': '',
         })
     return alive_list
-
-
-def get_binary_supported_flags(bin_path: Path) -> Set[str]:
-    """Probes `<binary> --help` once per mtime and returns supported CLI flags."""
-    if not bin_path or not bin_path.is_file():
-        return set()
-    key = str(bin_path.resolve())
-    try:
-        mtime = bin_path.stat().st_mtime
-    except Exception:
-        mtime = 0.0
-    cached = _binary_flags_cache.get(key)
-    if cached and cached[0] == mtime:
-        return cached[1]
-    env = build_binary_env(bin_path)
-    bin_parent = str(bin_path.resolve().parent)
-    cmd = [sys.executable, key, '--help'] if bin_path.suffix.lower() == '.py' else [key, '--help']
-    flags: Set[str] = set()
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5, cwd=bin_parent, env=env, **no_window_kwargs())
-        out = (res.stdout or '') + '\n' + (res.stderr or '')
-        for token in re.findall(r'(?<!\w)(--[a-zA-Z0-9][a-zA-Z0-9_-]*|-[a-zA-Z0-9]+)', out):
-            flags.add(token)
-    except Exception:
-        pass
-    _binary_flags_cache[key] = (mtime, flags)
-    return flags
 
 
 def strip_incompatible_parallel_flags(custom_args: List[str], parallel_slots: int) -> Tuple[List[str], bool]:
@@ -160,40 +132,6 @@ def strip_incompatible_parallel_flags(custom_args: List[str], parallel_slots: in
         cleaned.append(arg)
         i += 1
     return cleaned, stripped
-
-
-_FORBIDDEN_CUSTOM_FLAGS = {
-    '--host', '-h', '--port', '--api-key', '--api-key-file',
-    '--password', '--log-file', '--slot-save-path',
-    '--ssl-key-file', '--ssl-cert-file',
-}
-
-
-def parse_and_sanitize_custom_flags(raw_flags: str) -> List[str]:
-    """Splits custom_flags with shlex and strips security-sensitive flag overrides."""
-    if not raw_flags or not raw_flags.strip():
-        return []
-    try:
-        tokens = shlex.split(raw_flags)
-    except ValueError:
-        tokens = raw_flags.split()
-    out: List[str] = []
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        low = tok.lower()
-        if low in _FORBIDDEN_CUSTOM_FLAGS:
-            if i + 1 < len(tokens) and not tokens[i + 1].startswith('-'):
-                i += 2
-            else:
-                i += 1
-            continue
-        if any(low.startswith(f + '=') for f in _FORBIDDEN_CUSTOM_FLAGS):
-            i += 1
-            continue
-        out.append(tok)
-        i += 1
-    return out
 
 
 def sanitize_managed_custom_flags(
@@ -259,6 +197,55 @@ def sanitize_managed_custom_flags(
     return cleaned
 
 
+def _persist_deploy_settings(params: Any, model_path_override: Optional[str] = None) -> None:
+    """P1-11: single settings dict shared by /api/start and launch_harness_by_id so persisted state never diverges."""
+    active_info = runtime_state.get('active') or {}
+    dspark_active = bool(active_info.get('dspark_active'))
+    model_path = model_path_override if model_path_override is not None else (params.model_path or load_settings().get('last_model_path', ''))
+    data: Dict[str, Any] = {
+        'last_model_path': model_path,
+        'last_backend': params.backend,
+        'last_alias': params.alias,
+        'last_layers': params.layers,
+        'last_context': params.context,
+        'last_parallel': params.parallel,
+        'last_threads': params.threads,
+        'last_threads_batch': params.threads_batch,
+        'last_batch': params.batch,
+        'last_ubatch': params.ubatch,
+        'last_flash_attn': params.flash_attn,
+        'last_kv_cache': params.kv_cache,
+        'last_context_extend': params.context_extend,
+        'last_rag_enabled': params.rag_enabled,
+        'last_temp': params.temp,
+        'last_top_p': params.top_p,
+        'last_top_k': params.top_k,
+        'last_min_p': params.min_p,
+        'last_repeat_penalty': params.repeat_penalty,
+        'last_main_gpu': params.main_gpu,
+        'last_split_mode': params.split_mode,
+        'last_lan_access': params.lan_access,
+        'last_reasoning': params.reasoning,
+        'last_mtp_mode': params.mtp_mode,
+        'last_spec_draft_n_max': params.spec_draft_n_max,
+        'last_spec_draft_p_min': params.spec_draft_p_min,
+        'last_mmproj_mode': params.mmproj_mode,
+        'last_ple_mode': params.ple_mode,
+        'last_lazy_mode': params.lazy_mode,
+        'last_mlx_max_tokens': getattr(params, 'mlx_max_tokens', 4096),
+        'last_mlx_draft_model': getattr(params, 'mlx_draft_model', ''),
+        'last_mlx_trust_remote_code': bool(getattr(params, 'mlx_trust_remote_code', False)),
+        # P1-11: keep explicit DSpark draft-tuning overrides in persisted custom_flags while that run is active.
+        'last_custom_flags': serialize_flags(sanitize_managed_custom_flags(
+            parse_and_sanitize_custom_flags(params.custom_flags or ''), preserve_draft_tuning=dspark_active,
+        )),
+    }
+    project_dir = getattr(params, 'project_dir', None)
+    if project_dir:
+        data['last_project_dir'] = str(project_dir)
+    save_settings(data)
+
+
 def load_downloads():
     """Load persisted downloads state from config/config.json."""
     cfg = load_config()
@@ -277,9 +264,61 @@ def load_downloads():
 
 downloads: Dict[str, Any] = {}
 runtime_state = {'active': None, 'pid': None}
+# Monotonic deploy counter: bumped on every /api/start and /api/stop so background harness-sync threads can
+# detect that their deploy was superseded (a stop happened mid-flight) and abort instead of writing stale configs.
+_deploy_generation = 0
+
+
+def next_deploy_generation() -> int:
+    """Returns the new value of `_deploy_generation` after incrementing it."""
+    global _deploy_generation
+    with lock:
+        _deploy_generation += 1
+        return _deploy_generation
+
+
+def _wait_engine_ready(proc_ref, deploy_gen: Optional[int] = None, timeout: float = 90.0) -> bool:
+    """
+    Bounded /health readiness wait for the engine started by this dashboard process.
+
+    Aborts early when `_deploy_generation` moved (a newer start/stop superseded this deploy) or the child
+    exited. `proc_ref=None` returns True immediately so unit tests that mock the launcher never block here.
+    """
+    if proc_ref is None:
+        return True
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if deploy_gen is not None and _deploy_generation != deploy_gen:
+            return False
+        try:
+            if proc_ref.poll() is not None:
+                return False
+        except Exception:
+            return False
+        try:
+            with urllib.request.urlopen(f'http://127.0.0.1:{PORT}/health', timeout=2):
+                return True
+        except Exception:
+            time.sleep(0.5)
+    return False
 
 
 @asynccontextmanager
+def _clear_llmcode_secrets_and_revert(context_tag: str) -> None:
+    """C2 stop contract: clear api_key/agent.env/dash_token and revert global harness overrides (idempotent)."""
+    try:
+        revert_harness_configs(HOME)
+    except Exception as exc:
+        append_log(f'[{context_tag}] harness config revert failed: {exc}')
+    clear_api_key()
+    for f in (DASH_TOKEN_FILE,):
+        try:
+            if f.is_file():
+                f.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
 async def _lifespan(_app: FastAPI):
     global downloads, _poller_started, proc, log_handle
     sync_config()
@@ -289,6 +328,26 @@ async def _lifespan(_app: FastAPI):
     if not _poller_started:
         _poller_started = True
         threading.Thread(target=_status_poller, daemon=True, name='status-poller').start()
+
+    # C1/P0-1: register this dashboard process in the per-role PID registry (ownership for stop paths).
+    dash_host = os.environ.get('LLMCODE_DASH_HOST', '127.0.0.1') or '127.0.0.1'
+    try:
+        dash_port = int(os.environ.get('LLMCODE_DASH_PORT') or load_config().get('settings', {}).get('dash_port') or 7860)
+    except Exception:
+        dash_port = 7860
+    register_role_pid('dash', os.getpid(), exe=sys.executable, port=dash_port, host=dash_host)
+
+    # C2 stale startup recovery: a previous session died without cleanup - revert harness overrides and
+    # drop credentials when the registry shows no live engine to serve them.
+    try:
+        state = load_harness_state()
+        any_active = bool(state) and any(isinstance(v, dict) and v.get('active') for v in state.values())
+        if any_active and not role_running('engine'):
+            append_log('[startup] Stale harness overrides detected with no live engine; reverting configs and clearing secrets.')
+            _clear_llmcode_secrets_and_revert('startup-recovery')
+    except Exception as exc:
+        append_log(f'[startup] Stale-state recovery check failed: {exc}')
+
     try:
         yield
     finally:
@@ -298,6 +357,7 @@ async def _lifespan(_app: FastAPI):
             if proc is not None and proc.poll() is None:
                 kill_process_tree(proc.pid)
                 proc = None
+            clear_role_pid('engine')
             runtime_state['active'] = None
             runtime_state['pid'] = None
             if log_handle is not None:
@@ -306,11 +366,14 @@ async def _lifespan(_app: FastAPI):
                 except Exception:
                     pass
                 log_handle = None
+        # C2: dashboard shutdown always reverts global harness configs and clears secrets, even with 0 live PIDs.
+        _clear_llmcode_secrets_and_revert('shutdown')
+        clear_role_pid('dash')
 
 
 app = FastAPI(title='llmCode', docs_url='/api/docs', openapi_url='/api/openapi.json', lifespan=_lifespan)
 
-_LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1', 'testserver'}
+_LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1'}
 
 
 def _is_loopback_bind() -> bool:
@@ -328,7 +391,12 @@ async def security_guard_middleware(request: Request, call_next):
     if is_loopback:
         host_hdr = (request.headers.get('host') or '').strip().lower()
         hostname = host_hdr.split(']')[0].lstrip('[') if host_hdr.startswith('[') else host_hdr.split(':')[0]
-        if hostname and hostname not in _LOOPBACK_HOSTS:
+        # P0-8: 'testserver' is only trusted for Starlette TestClient requests (client host 'testclient');
+        # a remote peer must never spoof it to bypass the Host allow-list.
+        allowed = set(_LOOPBACK_HOSTS)
+        if request.client and request.client.host == 'testclient':
+            allowed.add('testserver')
+        if hostname and hostname not in allowed:
             return JSONResponse(status_code=403, content={'detail': 'Invalid Host header'})
         if path.startswith('/api/') and request.method.upper() not in ('GET', 'HEAD', 'OPTIONS'):
             for hdr_name in ('origin', 'referer'):
@@ -1138,28 +1206,69 @@ def get_gguf_architecture(model_path: Path) -> str:
     return get_gguf_metadata(model_path).get('architecture', '')
 
 
+_SPLIT_GGUF_RE = re.compile(r'^(?P<prefix>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$')
+
+
+def split_gguf_info(name: str) -> Optional[Tuple[str, int, int]]:
+    """Returns (prefix, idx, total) when `name` is one shard of a strictly-numbered split GGUF set."""
+    m = _SPLIT_GGUF_RE.match(name or '')
+    if not m:
+        return None
+    return m.group('prefix'), int(m.group('idx')), int(m.group('total'))
+
+
+def is_mtp_sidecar_name(name: str) -> bool:
+    """True for `mtp-*.gguf` MTP weight sidecars that are never standalone launch targets."""
+    low = (name or '').lower()
+    return low.startswith('mtp-') and low.endswith('.gguf')
+
+
 @app.get('/api/models')
 def models():
     found = []
     if MODEL_DIR.exists():
+        # P0-5: per-parent-dir split-shard census so shard 1 can report the summed size of all siblings.
+        shard_census: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for p in sorted(MODEL_DIR.rglob('*.gguf')):
+            try:
+                if not p.is_file():
+                    continue
+            except Exception:
+                continue
+            info = split_gguf_info(p.name)
+            if info and int(info[1]) <= int(info[2]):
+                shard_census.setdefault((str(p.parent), info[0]), []).append(
+                    {'path': str(p), 'size_bytes': p.stat().st_size, 'idx': int(info[1])}
+                )
         for p in sorted(MODEL_DIR.rglob('*.gguf')):
             if p.is_file():
                 st = p.stat()
                 is_mmproj = 'mmproj' in p.name.lower()
                 is_dspark = p.name.lower().startswith('dspark-')
                 is_ple = is_ple_sidecar_name(p.name)
-                meta = get_gguf_metadata(p) if not (is_mmproj or is_dspark or is_ple) else {}
+                split_info = None if (is_mmproj or is_dspark or is_ple) else split_gguf_info(p.name)
+                is_split_shard = bool(split_info and int(split_info[1]) > 1 and int(split_info[1]) <= int(split_info[2]))
+                is_mtp_sidecar = not (is_mmproj or is_dspark or is_ple or is_split_shard) and is_mtp_sidecar_name(p.name)
+                size_bytes = st.st_size
+                if split_info and int(split_info[1]) == 1:
+                    siblings = shard_census.get((str(p.parent), split_info[0]), [])
+                    summed = sum(s['size_bytes'] for s in siblings)
+                    if summed > size_bytes:
+                        size_bytes = summed
+                meta = get_gguf_metadata(p) if not (is_mmproj or is_dspark or is_ple or is_split_shard or is_mtp_sidecar) else {}
                 found.append({
                     'format': 'gguf',
                     'path': str(p),
                     'name': p.name,
                     'relative': p.relative_to(MODEL_DIR).as_posix(),
-                    'size_gb': round(st.st_size / 1e9, 2),
-                    'size_bytes': st.st_size,
+                    'size_gb': round(size_bytes / 1e9, 2),
+                    'size_bytes': size_bytes,
                     'modified': datetime.fromtimestamp(st.st_mtime).isoformat(timespec='minutes'),
                     'mmproj': is_mmproj,
                     'dspark': is_dspark,
                     'ple': is_ple,
+                    'split_shard': is_split_shard,
+                    'mtp_sidecar': is_mtp_sidecar,
                     'architecture': meta.get('architecture', ''),
                     'context_length': meta.get('context_length', 0),
                     'nextn_predict_layers': meta.get('nextn_predict_layers', 0),
@@ -1200,6 +1309,8 @@ def models():
                     'modified': datetime.fromtimestamp(st.st_mtime).isoformat(timespec='minutes'),
                     'mmproj': False,
                     'dspark': False,
+                    'split_shard': False,
+                    'mtp_sidecar': False,
                     'architecture': meta['architecture'],
                     'context_length': meta['context_length'],
                     'quantization_bits': meta['quantization_bits'],
@@ -1472,13 +1583,14 @@ def launch_backend_process(backend, path, params):
         if mmproj_mode == 'auto' and sibling_mmproj and sibling_mmproj.get('path'):
             args.extend(['--mmproj', str(sibling_mmproj['path'])])
         ple_active = bool(ple_mode == 'auto' and sibling_ple and sibling_ple.get('path'))
-        if ple_active and (not supported or '--ple' in supported):
+        # P0-6 fail CLOSED: fork-only flags are emitted only when the probe positively confirmed support.
+        if ple_active and '--ple' in supported:
             args.extend(['--ple', str(sibling_ple['path'])])
-        if not supported or '--lazy-mode' in supported:
+        lazy_wanted = ple_active or lazy_mode == 'on'
+        if lazy_wanted and '--lazy-mode' in supported and not any('--lazy-mode' in a or a == '-lzm' for a in custom_args):
             args.extend(['--lazy-mode', lazy_mode])
-        if lazy_mode in ('auto', 'on') and not any('per_layer_token_embd' in a for a in custom_args):
-            if not supported or '-ot' in supported or '--override-tensor' in supported:
-                args.extend(['-ot', 'per_layer_token_embd=CPU'])
+        if lazy_wanted and not any('per_layer_token_embd' in a for a in custom_args) and ('-ot' in supported or '--override-tensor' in supported):
+            args.extend(['-ot', 'per_layer_token_embd=CPU'])
         args.extend(custom_args)
 
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -1532,6 +1644,9 @@ def launch_backend_process(backend, path, params):
             500,
             f"{backend} exited immediately (code {exit_code}). Check Server Console Logs for details."
         )
+
+    # C1/P0-1: record engine ownership so stop paths can verify (pid, create_time) before killing.
+    register_role_pid('engine', proc.pid, exe=str(args[0]), port=PORT, host=bind_host)
 
     if backend == 'ollama':
         # Register model against the newly started Ollama daemon on 127.0.0.1:PORT
@@ -1610,16 +1725,18 @@ def _sync_harness_configs_sync(
     backend: str = 'llama.cpp',
     cfg: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Synchronously writes OpenCode, Claude, and Codex configs (global + isolated) on Deploy."""
+    """Synchronously writes the OpenCode config on Deploy; Claude/Codex wait for `_sync_external_harnesses`.
+
+    Why split: per C3 the endpoint/model overrides are merged directly into each harness's real global
+    config only AFTER a verified base URL exists (native probe or started LiteLLM proxy). Writing `:8180`
+    speculatively here would point Claude at a proxy that may never come up.
+    """
     cfg_now = cfg if cfg is not None else load_config()
     selected = set(get_selected_agents(cfg_now))
     agents = cfg_now.get('agents', {})
     want_opencode = 'opencode' in selected or bool(agents.get('opencode_installed'))
-    want_claude = 'claude' in selected or bool(agents.get('claude_installed'))
-    want_codex = 'codex' in selected or bool(agents.get('codex_installed'))
 
     proxy_port = PORT + PROXY_PORT_OFFSET
-    proxy_url = f'http://127.0.0.1:{proxy_port}'
 
     if want_opencode:
         oc_port = proxy_port if backend == 'mlx' else PORT
@@ -1627,21 +1744,6 @@ def _sync_harness_configs_sync(
             write_opencode_config(None, alias, oc_port, context_limit=context)
         except Exception as exc:
             print(f'[harness-sync] OpenCode config sync failed: {exc}', flush=True)
-
-    if want_claude:
-        try:
-            write_claude_settings(HOME, proxy_url, alias, context=context, update_global=True)
-        except Exception as exc:
-            print(f'[harness-sync] Claude settings sync failed: {exc}', flush=True)
-
-    if want_codex:
-        codex_url = f'http://127.0.0.1:{PORT}' if backend == 'llama.cpp' else proxy_url
-        try:
-            write_codex_default_config(HOME, codex_url, alias, context=context, update_global=True)
-            if agents.get('codex'):
-                write_codex_shim(HOME, agents['codex'], key_file=API_KEY_FILE, venv_dir=ROOT / '.venv')
-        except Exception as exc:
-            print(f'[harness-sync] Codex config sync failed: {exc}', flush=True)
 
 
 def _sync_external_harnesses(
@@ -1651,23 +1753,37 @@ def _sync_external_harnesses(
     backend: str = 'llama.cpp',
     upstream_model: Optional[str] = None,
     lan_access: bool = False,
+    deploy_gen: Optional[int] = None,
 ) -> None:
     """Starts LiteLLM proxy directly on deploy and syncs external Claude/Codex configs."""
     cfg = load_config()
     selected = set(get_selected_agents(cfg))
-    agents = cfg.get('agents', {})
-    want_claude = 'claude' in selected or bool(agents.get('claude_installed'))
-    want_codex = 'codex' in selected or bool(agents.get('codex_installed'))
-    want_opencode = 'opencode' in selected or bool(agents.get('opencode_installed'))
-    need_mlx_proxy = backend == 'mlx' and (lan_access or want_opencode or want_claude or want_codex)
+    want_claude = 'claude' in selected or bool(cfg.get('agents', {}).get('claude_installed'))
+    want_codex = 'codex' in selected or bool(cfg.get('agents', {}).get('codex_installed'))
+    need_mlx_proxy = backend == 'mlx' and (lan_access or want_claude or want_codex)
     if not (want_claude or want_codex or need_mlx_proxy):
         return
 
+    # Abort if a newer /api/start or /api/stop superseded this deploy before we began.
+    with lock:
+        if deploy_gen is not None and _deploy_generation != deploy_gen:
+            return
+
     key = expected_key or ''
-    proxy_url: Optional[str] = None
     proxy_bind = '0.0.0.0' if (backend == 'mlx' and lan_access) else '127.0.0.1'
+
+    # Engine readiness first: harness configs must point at a verified-live endpoint, not a spawning one.
+    if not _wait_engine_ready(proc, deploy_gen):
+        append_log('[harness-sync] Aborted: engine not ready or deploy superseded before proxy start.')
+        return
+
+    proxy_url: Optional[str] = None
     if want_claude or backend != 'llama.cpp' or need_mlx_proxy:
         try:
+            with lock:
+                if deploy_gen is not None and _deploy_generation != deploy_gen:
+                    append_log('[harness-sync] Aborted: deploy superseded before proxy start.')
+                    return
             if backend == 'mlx':
                 proxy_url = ensure_litellm_proxy(
                     f'http://127.0.0.1:{PORT}',
@@ -1683,69 +1799,46 @@ def _sync_external_harnesses(
             print(f'[harness-sync] LiteLLM proxy start failed: {exc}', flush=True)
 
     if want_claude and proxy_url:
+        with lock:
+            stale = deploy_gen is not None and _deploy_generation != deploy_gen
+        if stale:
+            append_log('[harness-sync] Aborted: deploy superseded before Claude config write.')
+            return
         try:
+            # Direct merge into ~/.claude/settings.json; only reached once the proxy URL is verified live.
             write_claude_settings(HOME, proxy_url, alias, context=context, update_global=True)
         except Exception as exc:
             print(f'[harness-sync] Claude settings sync failed: {exc}', flush=True)
 
     if want_codex:
-        codex_url = f'http://127.0.0.1:{PORT}' if backend == 'llama.cpp' else proxy_url
-        if codex_url:
-            try:
-                write_codex_default_config(HOME, codex_url, alias, context=context, update_global=True)
-                if agents.get('codex'):
-                    write_codex_shim(HOME, agents['codex'], key_file=API_KEY_FILE, venv_dir=ROOT / '.venv')
-            except Exception as exc:
-                print(f'[harness-sync] Codex config sync failed: {exc}', flush=True)
+        with lock:
+            stale = deploy_gen is not None and _deploy_generation != deploy_gen
+        if stale:
+            append_log('[harness-sync] Aborted: deploy superseded before Codex config write.')
+            return
+        try:
+            # C3: direct merge into ~/.codex/config.toml root keys + [model_providers.llmcode].
+            base_url, _mode = resolve_base_url('responses', PORT, alias, key, upstream_model=upstream_model, bind_host=proxy_bind)
+            write_codex_default_config(HOME, base_url, alias, context=context, update_global=True)
+        except Exception as exc:
+            print(f'[harness-sync] Codex config sync failed: {exc}', flush=True)
 
 
 @app.post('/api/start')
 def start(params: Deploy):
     path = safe_model_path(params.path, backend=params.backend)
+    gen = next_deploy_generation()
     with lock:
         if alive():
             raise HTTPException(409, 'A server started by this dashboard is already running. Stop it first.')
         args = launch_backend_process(params.backend, path, params)
-        save_settings({
-            'last_model_path': str(path),
-            'last_backend': params.backend,
-            'last_alias': params.alias,
-            'last_layers': params.layers,
-            'last_context': params.context,
-            'last_parallel': params.parallel,
-            'last_threads': params.threads,
-            'last_threads_batch': params.threads_batch,
-            'last_batch': params.batch,
-            'last_ubatch': params.ubatch,
-            'last_flash_attn': params.flash_attn,
-            'last_kv_cache': params.kv_cache,
-            'last_context_extend': params.context_extend,
-            'last_rag_enabled': params.rag_enabled,
-            'last_temp': params.temp,
-            'last_top_p': params.top_p,
-            'last_top_k': params.top_k,
-            'last_min_p': params.min_p,
-            'last_repeat_penalty': params.repeat_penalty,
-            'last_main_gpu': params.main_gpu,
-            'last_split_mode': params.split_mode,
-            'last_lan_access': params.lan_access,
-            'last_reasoning': params.reasoning,
-            'last_mtp_mode': params.mtp_mode,
-            'last_spec_draft_n_max': params.spec_draft_n_max,
-            'last_spec_draft_p_min': params.spec_draft_p_min,
-            'last_mmproj_mode': params.mmproj_mode,
-            'last_ple_mode': params.ple_mode,
-            'last_lazy_mode': params.lazy_mode,
-            'last_mlx_max_tokens': params.mlx_max_tokens,
-            'last_mlx_draft_model': params.mlx_draft_model,
-            'last_mlx_trust_remote_code': params.mlx_trust_remote_code,
-            'last_custom_flags': ' '.join(sanitize_managed_custom_flags(parse_and_sanitize_custom_flags(params.custom_flags))),
-        })
+        _persist_deploy_settings(params, model_path_override=str(path))
         cfg_now = load_config()
         _sync_harness_configs_sync(params.alias, params.context, backend=params.backend, cfg=cfg_now)
         threading.Thread(
             target=_sync_external_harnesses,
             args=(params.alias, params.context, get_current_api_key(), params.backend, str(path) if params.backend == 'mlx' else None, params.lan_access),
+            kwargs={'deploy_gen': gen},
             daemon=True,
             name='harness-sync',
         ).start()
@@ -1755,9 +1848,11 @@ def start(params: Deploy):
 @app.post('/api/stop')
 def stop():
     global proc, log_handle
+    next_deploy_generation()
     with lock:
         stop_litellm_proxy()
-        clear_api_key()
+        # C2: always revert harness overrides + clear secrets, even when 0 live PIDs exist.
+        _clear_llmcode_secrets_and_revert('api-stop')
         if log_handle is not None:
             try:
                 log_handle.close()
@@ -1771,6 +1866,7 @@ def stop():
             return {'ok': True, 'message': 'No dashboard-managed server running'}
         pid = proc.pid
         kill_process_tree(pid)
+        clear_role_pid('engine')
         try:
             proc.wait(timeout=3)
         except Exception:
@@ -2179,39 +2275,8 @@ def launch_harness_by_id(harness_id: str, params: HarnessLaunch) -> Dict[str, An
             path = safe_model_path(model_path, backend=params.backend)
             launch_backend_process(params.backend, path, params)
 
-    save_settings({
-        'last_model_path': params.model_path or load_settings().get('last_model_path', ''),
-        'last_backend': params.backend,
-        'last_alias': params.alias,
-        'last_layers': params.layers,
-        'last_context': params.context,
-        'last_parallel': params.parallel,
-        'last_threads': params.threads,
-        'last_threads_batch': params.threads_batch,
-        'last_batch': params.batch,
-        'last_ubatch': params.ubatch,
-        'last_flash_attn': params.flash_attn,
-        'last_kv_cache': params.kv_cache,
-        'last_context_extend': params.context_extend,
-        'last_rag_enabled': params.rag_enabled,
-        'last_temp': params.temp,
-        'last_top_p': params.top_p,
-        'last_top_k': params.top_k,
-        'last_min_p': params.min_p,
-        'last_repeat_penalty': params.repeat_penalty,
-        'last_main_gpu': params.main_gpu,
-        'last_split_mode': params.split_mode,
-        'last_lan_access': params.lan_access,
-        'last_reasoning': params.reasoning,
-        'last_mtp_mode': params.mtp_mode,
-        'last_spec_draft_n_max': params.spec_draft_n_max,
-        'last_spec_draft_p_min': params.spec_draft_p_min,
-        'last_mmproj_mode': params.mmproj_mode,
-        'last_ple_mode': params.ple_mode,
-        'last_lazy_mode': params.lazy_mode,
-        'last_custom_flags': ' '.join(sanitize_managed_custom_flags(parse_and_sanitize_custom_flags(params.custom_flags))),
-        'last_project_dir': str(project),
-    })
+    params.project_dir = str(project)  # resolved absolute path persisted by the shared settings helper
+    _persist_deploy_settings(params, model_path_override=params.model_path or load_settings().get('last_model_path', ''))
 
     rag_file = None
     if params.rag_enabled:
@@ -2261,7 +2326,6 @@ def launch_harness_by_id(harness_id: str, params: HarnessLaunch) -> Dict[str, An
             restore=params.restore_history,
             session_id=params.session_id,
             key_file=API_KEY_FILE,
-            settings_file=HOME / '.claude' / 'llmcode.settings.json',
         )
         h_proc = spawn_in_terminal(cmd, cwd=project, title="Claude Code CLI")
 
@@ -2271,9 +2335,8 @@ def launch_harness_by_id(harness_id: str, params: HarnessLaunch) -> Dict[str, An
             raise HTTPException(400, 'Codex binary not found in venv or PATH. Run setup first.')
         base_url, ep_mode = resolve_base_url('responses', PORT, params.alias, curr_api_key, upstream_model=upstream_model, bind_host=proxy_bind)
         warning_msg = context_warning('codex', params.context)
-        write_codex_profile(HOME, base_url, params.alias, context=params.context)
+        # C3: direct merge into ~/.codex/config.toml root keys + [model_providers.llmcode]; no profile/shim.
         write_codex_default_config(HOME, base_url, params.alias, context=params.context)
-        write_codex_shim(HOME, codex_bin, key_file=API_KEY_FILE, venv_dir=ROOT / '.venv')
         cmd = build_launch_command(
             'codex',
             codex_bin,

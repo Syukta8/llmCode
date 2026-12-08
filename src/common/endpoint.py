@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from src.common.paths import CONFIG_DIR, LOG_DIR, REPO_ROOT, no_window_kwargs
+from src.common.process import clear_role_pid, get_process_create_time, kill_process_tree, register_role_pid
 
 PROXY_PORT_OFFSET = 100
 PROXY_CONFIG_FILE = CONFIG_DIR / 'litellm_proxy.yaml'
@@ -136,8 +137,26 @@ def ensure_litellm_proxy(
         _proxy['signature'] = signature
         _proxy['port'] = port
         _proxy['bind_host'] = host
-    _wait_ready(port, proc_ref)
+    # C1: record proxy ownership so stop paths can verify (pid, create_time) before killing.
+    if isinstance(getattr(proc_ref, 'pid', None), int):
+        register_role_pid('proxy', proc_ref.pid, get_process_create_time(proc_ref.pid), exe=str(exe), port=port, host=host)
+    try:
+        _wait_ready(port, proc_ref)
+    except Exception as exc:
+        # A proxy that never became healthy is worse than none: kill it and surface the failure.
+        stop_litellm_proxy()
+        _log_proxy_error(f'proxy failed readiness on port {port}: {exc}')
+        raise
     return f'http://127.0.0.1:{port}'
+
+
+def _log_proxy_error(message: str) -> None:
+    """Best-effort error trail for proxy failures; prefers the dashboard's append_log but never fails on it."""
+    try:
+        from src.LLMServer.app import append_log
+        append_log(f'[litellm-proxy] {message}')
+    except Exception:
+        pass
 
 
 def _wait_ready(port: int, proc_ref: Optional[subprocess.Popen] = None, timeout: float = 60.0) -> None:
@@ -151,14 +170,26 @@ def _wait_ready(port: int, proc_ref: Optional[subprocess.Popen] = None, timeout:
                 return
         except Exception:
             time.sleep(0.5)
+    # Timeout: kill the stalled child so it cannot hold the port or retry with a stale key.
+    if proc_ref is not None and isinstance(getattr(proc_ref, 'pid', None), int):
+        try:
+            kill_process_tree(proc_ref.pid)
+        except Exception:
+            pass
     raise RuntimeError(f'LiteLLM proxy not ready on port {port} after {int(timeout)}s; see {PROXY_LOG_FILE}')
 
 
 def _stop_locked() -> None:
     p = _proxy['proc']
     if p is not None and p.poll() is None:
-        from src.common.process import kill_process_tree
-        kill_process_tree(p.pid)
+        pid = getattr(p, 'pid', None)
+        kill_process_tree(pid)
+        try:
+            # Reap the child so it does not linger as a zombie holding port/log handles.
+            p.wait(timeout=3)
+        except Exception:
+            pass
+    clear_role_pid('proxy')
     _proxy.update(proc=None, signature=None, port=None, bind_host='127.0.0.1')
 
 
@@ -169,9 +200,10 @@ def stop_litellm_proxy() -> None:
 
 
 def proxy_status() -> Dict[str, Any]:
-    p = _proxy['proc']
-    running = p is not None and p.poll() is None
-    return {'running': running, 'port': _proxy['port'] if running else None, 'bind_host': _proxy.get('bind_host', '127.0.0.1') if running else None}
+    with _lock:
+        p = _proxy['proc']
+        running = p is not None and p.poll() is None
+        return {'running': running, 'port': _proxy['port'] if running else None, 'bind_host': _proxy.get('bind_host', '127.0.0.1') if running else None}
 
 
 def resolve_base_url(

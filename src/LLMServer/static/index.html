@@ -753,6 +753,83 @@ let dirBrowserOpen = false;
 let downloadsPollTimer = null;
 const $ = id => document.getElementById(id);
 
+// Dashboard token auth gate (P0-8-FE): non-loopback binds require X-LLMCode-Token on /api/* except /api/health.
+const DASH_TOKEN_KEY = 'llmcode_dash_token';
+let _authPromptOpen = false;
+let _pollAuthRequired = false;
+
+function storedDashToken() {
+  try { return sessionStorage.getItem(DASH_TOKEN_KEY) || ''; } catch (e) { return ''; }
+}
+
+// All /api/* fetches attach the dashboard token header when one is stored.
+function authHeaders(extra = {}) {
+  const t = storedDashToken();
+  return t ? Object.assign({ 'X-LLMCode-Token': t }, extra) : extra;
+}
+
+function ensureAuthPrompt() {
+  if (_authPromptOpen || $('authOverlay')) return;
+  _authPromptOpen = true;
+  const overlay = document.createElement('div');
+  overlay.id = 'authOverlay';
+  Object.assign(overlay.style, { position: 'fixed', inset: '0', background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: '200' });
+  const box = document.createElement('div');
+  Object.assign(box.style, { background: '#111827', border: '1px solid #1f2937', borderRadius: '10px', padding: '24px', width: '100%', maxWidth: '420px' });
+  const title = document.createElement('div');
+  title.textContent = 'Dashboard Authentication Required';
+  Object.assign(title.style, { color: '#f3f4f6', fontWeight: '700', fontSize: '15px', marginBottom: '8px' });
+  const hint = document.createElement('div');
+  hint.textContent = 'Enter the dashboard token shown by the launcher CLI. Polling is paused until authenticated.';
+  Object.assign(hint.style, { color: '#9ca3af', fontSize: '12.5px', marginBottom: '14px' });
+  const input = document.createElement('input');
+  input.type = 'password';
+  input.className = 'mono';
+  input.placeholder = 'Dashboard token';
+  input.autocomplete = 'off';
+  input.addEventListener('keydown', ev => { if (ev.key === 'Enter') submitToken(); });
+  const errEl = document.createElement('div');
+  errEl.id = 'authErr';
+  Object.assign(errEl.style, { color: '#f43f5e', fontSize: '12px', marginTop: '8px', display: 'none' });
+  const showAuthError = (msg) => { errEl.textContent = msg; errEl.style.display = 'block'; };
+  const btnRow = document.createElement('div');
+  Object.assign(btnRow.style, { display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '14px' });
+  const submit = document.createElement('button');
+  submit.className = 'primary';
+  submit.type = 'button';
+  submit.textContent = 'Unlock';
+  submit.addEventListener('click', submitToken);
+  btnRow.append(submit);
+  box.append(title, hint, input, errEl, btnRow);
+  overlay.appendChild(box);
+  document.body.appendChild(overlay);
+  input.focus();
+
+  async function submitToken() {
+    const t = input.value.trim();
+    if (!t) return;
+    errEl.style.display = 'none';
+    try { sessionStorage.setItem(DASH_TOKEN_KEY, t); } catch (e) {}
+    // Re-probe before closing the gate: on 401 handleUnauthorized clears the token while _authPromptOpen
+    // is still true, so the existing overlay stays up and we surface the rejection inline instead of flapping.
+    try { await refreshStatus(); } catch (e) {}
+    if (!storedDashToken()) { showAuthError('Token rejected. Check launcher CLI output.'); return; }
+    _pollAuthRequired = false;
+    overlay.remove();
+    _authPromptOpen = false;
+  }
+}
+
+// 401 handler for the central api() wrapper: clears a stale/stored token, pauses pollers, opens ONE prompt.
+function handleUnauthorized() {
+  try { sessionStorage.removeItem(DASH_TOKEN_KEY); } catch (e) {}
+  _pollAuthRequired = true;
+  // /api/health is auth-exempt per contract, so it cannot prove enforcement: a 401 anywhere means gate.
+  const wasOpen = _authPromptOpen;
+  ensureAuthPrompt();
+  if (!wasOpen) toast('Auth: dashboard token required');
+}
+
 
 function copyApiKey() {
   const key = window.currentApiKey;
@@ -794,8 +871,13 @@ function toast(msg) {
 }
 
 async function api(path, opt = {}) {
+  opt.headers = authHeaders(opt.headers || {});
   let r = await fetch('/api' + path, opt);
-  let data = await r.json();
+  if (r.status === 401) {
+    handleUnauthorized();
+    throw new Error('Dashboard token required');
+  }
+  let data = await r.json().catch(() => ({}));
   if (!r.ok) {
     let errText = r.statusText;
     if (typeof data.detail === 'string') {
@@ -957,7 +1039,8 @@ function renderModelDropdown() {
   const prev = sel.value;
   const isMlx = $('backendEngine') && $('backendEngine').value === 'mlx';
   sel.replaceChildren();
-  const filtered = (localModels || []).filter(m => !m.mmproj && !m.dspark && !m.ple && (isMlx ? m.format === 'mlx' : m.format !== 'mlx'));
+  // Split shards (index > 1) and MTP/Engram sidecars are never primary-selectable.
+  const filtered = (localModels || []).filter(m => !m.mmproj && !m.dspark && !m.ple && !m.split_shard && !m.mtp_sidecar && (isMlx ? m.format === 'mlx' : m.format !== 'mlx'));
   for (const m of filtered) {
     let o = document.createElement('option');
     o.value = m.path;
@@ -983,6 +1066,14 @@ function renderModelDropdown() {
   onModelSelectionChange();
 }
 
+// Model footprint in GB: prefer binary size_gib, else derive from byte size, else legacy decimal size_gb.
+function modelSizeGb(m) {
+  if (!m) return 0;
+  if (Number.isFinite(m.size_gib)) return m.size_gib;
+  if (Number.isFinite(m.size_bytes)) return Math.round((m.size_bytes / 1073741824) * 100) / 100;
+  return Number(m.size_gb) || 0;
+}
+
 async function loadModels() {
   try {
     let d = await api('/models');
@@ -1005,16 +1096,18 @@ async function loadModels() {
       name.textContent = (m.format === 'mlx' ? '[MLX] ' : '[GGUF] ') + m.relative;
       let size = document.createElement('span');
       size.className = 'model-size';
-      let metaLabel = m.size_gb + ' GB';
+      let metaLabel = Math.round(modelSizeGb(m) * 100) / 100 + ' GB';
       if (m.quantization_bits) metaLabel += ` · ${m.quantization_bits}-bit`;
       if (m.sibling_dspark) metaLabel += ' · DSpark';
       if (m.nextn_predict_layers > 0) metaLabel += ' · MTP';
       if (m.sibling_mmproj) metaLabel += ' · Vision';
+      if (m.mtp_sidecar || m.ple) metaLabel += ' · Engram';
       size.textContent = metaLabel;
       let btn = document.createElement('button');
       btn.className = 'subtle';
-      btn.textContent = m.mmproj ? 'Projector' : (m.dspark ? 'DSpark Draft' : 'Select');
-      btn.disabled = m.mmproj || m.dspark;
+      btn.textContent = m.mmproj ? 'Projector' : (m.dspark ? 'DSpark Draft' : (m.mtp_sidecar || m.split_shard) ? 'Sidecar / Shard' : 'Select');
+      // Split shards + MTP/Engram sidecars are inert: no per-model action for them.
+      btn.disabled = Boolean(m.mmproj) || Boolean(m.dspark) || Boolean(m.mtp_sidecar) || Boolean(m.split_shard);
       btn.onclick = () => {
         if (m.format === 'mlx' && $('mlxBackendOpt') && !$('mlxBackendOpt').disabled && $('backendEngine').value !== 'mlx') {
           $('backendEngine').value = 'mlx';
@@ -1047,13 +1140,41 @@ function getSelectedModelObj() {
   return (localModels || []).find(m => m.path === path) || null;
 }
 
+// Quote-aware split: whitespace inside 'single'/"double" quotes stays in one token (quotes stripped).
+function tokenizeCustomFlags(raw) {
+  const tokens = [];
+  let cur = '';
+  let quote = null;
+  for (const ch of raw.trim()) {
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) tokens.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  // Unterminated quote: rest of string is one token.
+  if (cur || quote) tokens.push(cur);
+  return tokens.filter(Boolean);
+}
+
+// DSpark draft-tuning active: sibling DSpark model + mtpMode in draft-dspark/auto.
+function isDsparkDraftTuningActive() {
+  const m = getSelectedModelObj();
+  const mode = $('mtpMode') ? $('mtpMode').value : 'auto';
+  return Boolean(m && m.sibling_dspark) && (mode === 'draft-dspark' || mode === 'auto');
+}
+
 function sanitizeCustomFlagsInput() {
   const el = $('custom_flags');
   if (!el || !el.value) return;
-  const tokens = el.value.trim().split(/\s+/).filter(Boolean);
-  const m = getSelectedModelObj();
-  const mode = $('mtpMode') ? $('mtpMode').value : 'auto';
-  const dsparkActive = Boolean(m && m.sibling_dspark) && (mode === 'draft-dspark' || mode === 'auto');
+  const tokens = tokenizeCustomFlags(el.value);
+  const dsparkActive = isDsparkDraftTuningActive();
   const specOpts = new Set([
     '--spec-type', '--spec-draft-model', '--model-draft', '-md',
     '--spec-draft-ngl', '-ngld', '--gpu-layers-draft', '--n-gpu-layers-draft',
@@ -1090,14 +1211,21 @@ function onModelSelectionChange() {
       baseContextSize = m.context_length;
     }
     if (badgesEl) {
-      const items = [];
-      if (m.architecture) items.push(`<span class="badge">${m.architecture}</span>`);
-      if (m.context_length > 0) items.push(`<span class="badge">Native ${Math.round(m.context_length / 1024)}K</span>`);
-      if (m.sibling_dspark) items.push(`<span class="badge" style="color:var(--emerald);">DSpark (${m.sibling_dspark.size_gb} GB)</span>`);
-      if (m.nextn_predict_layers > 0) items.push(`<span class="badge" style="color:var(--emerald);">MTP (${m.nextn_predict_layers} head)</span>`);
-      if (m.sibling_mmproj) items.push(`<span class="badge">mmproj (${m.sibling_mmproj.size_gb} GB)</span>`);
-      if (m.sibling_ple) items.push(`<span class="badge" style="color:var(--sky, #38bdf8);">Engram (${m.sibling_ple.size_gb} GB · CPU/Disk)</span>`);
-      badgesEl.innerHTML = items.join('');
+      const spans = [];
+      const mkBadge = (text, color) => {
+        const s = document.createElement('span');
+        s.className = 'badge';
+        s.textContent = text;
+        if (color) s.style.color = color;
+        return s;
+      };
+      if (m.architecture) spans.push(mkBadge(m.architecture));
+      if (m.context_length > 0) spans.push(mkBadge(`Native ${Math.round(m.context_length / 1024)}K`));
+      if (m.sibling_dspark) spans.push(mkBadge(`DSpark (${m.sibling_dspark.size_gb} GB)`, 'var(--emerald)'));
+      if (m.nextn_predict_layers > 0) spans.push(mkBadge(`MTP (${m.nextn_predict_layers} head)`, 'var(--emerald)'));
+      if (m.sibling_mmproj) spans.push(mkBadge(`mmproj (${m.sibling_mmproj.size_gb} GB)`));
+      if (m.sibling_ple) spans.push(mkBadge(`Engram (${m.sibling_ple.size_gb} GB · CPU/Disk)`, 'var(--sky, #38bdf8)'));
+      badgesEl.replaceChildren(...spans);
     }
     const pleBadge = $('pleBadge');
     if (pleBadge) {
@@ -1121,7 +1249,7 @@ function onModelSelectionChange() {
 
 function estimateSetupVramGb(m, totalCtx, kvPrecision, mtpActive, mmprojActive, dsparkActive = false) {
   if (!m) return { totalGb: 0, kvGb: 0, modelGb: 0, mmprojGb: 0, dsparkGb: 0 };
-  const modelGb = m.size_gb || 0;
+  const modelGb = modelSizeGb(m);
   const mmprojGb = (mmprojActive && m.sibling_mmproj) ? (m.sibling_mmproj.size_gb || 0) : 0;
   const dsparkGb = (dsparkActive && m.sibling_dspark) ? (m.sibling_dspark.size_gb || 0) : 0;
   const blocks = m.block_count || 48;
@@ -1159,10 +1287,11 @@ function updateVramAndMtpAdvisory() {
     if (m && m.format === 'mlx') {
       const maxTok = parseInt($('mlxMaxTokens') ? $('mlxMaxTokens').value : '4096', 10) || 4096;
       const kvOverheadGb = Math.round(((m.block_count || 32) * (m.head_count_kv || 8) * 256 * maxTok * 2 / 1e9) * 10) / 10;
-      const estGb = Math.round((m.size_gb + kvOverheadGb + 1.2) * 10) / 10;
+      const modelGb = modelSizeGb(m);
+      const estGb = Math.round((modelGb + kvOverheadGb + 1.2) * 10) / 10;
       if (ramBadge) ramBadge.textContent = ramGb > 0 ? `~${estGb} / ${ramGb} GB RAM` : `~${estGb} GB RAM`;
       if (ramGb > 0 && estGb > ramGb * 0.75) {
-        textEl.innerHTML = `<strong>Apple Unified Memory Pressure (${ramGb} GB):</strong> Estimated MLX footprint is <strong>~${estGb} GB</strong> (Weights: ${m.size_gb}G + KV/Metal overhead: ${(estGb - m.size_gb).toFixed(1)}G). Exceeding ~75% of macOS unified RAM triggers swap thrashing.`;
+        textEl.innerHTML = `<strong>Apple Unified Memory Pressure (${ramGb} GB):</strong> Estimated MLX footprint is <strong>~${estGb} GB</strong> (Weights: ${modelGb}G + KV/Metal overhead: ${(estGb - modelGb).toFixed(1)}G). Exceeding ~75% of macOS unified RAM triggers swap thrashing.`;
         banner.style.display = 'flex';
         return;
       }
@@ -1244,6 +1373,8 @@ function optimizeForVramAndMtp() {
     const hasMtp = !hasDspark && (m.nextn_predict_layers || 0) > 0;
     const mmprojActive = ($('mmprojMode') ? $('mmprojMode').value : 'auto') === 'auto' && Boolean(m.sibling_mmproj);
     const candidates = [nativeCtx, 524288, 262144, 131072, 65536, 32768, 16384, 8192].filter(c => c <= nativeCtx);
+    // No-fit default = smallest candidate (or 8192): never oversize the context when VRAM can't hold it.
+    targetCtx = candidates[candidates.length - 1] || 8192;
     for (const c of candidates) {
       const est = estimateSetupVramGb(m, c, 'q4_0', hasMtp, mmprojActive, hasDspark);
       if (est.totalGb <= vramGb * 0.94) {
@@ -1434,6 +1565,8 @@ function getDeployPayload() {
     mlx_draft_model: $('mlxDraftModel') ? $('mlxDraftModel').value.trim() : '',
     mlx_trust_remote_code: $('mlxTrustRemoteCode') ? $('mlxTrustRemoteCode').value === 'true' : false,
     custom_flags: $('custom_flags').value,
+    // Companion flag persisted alongside last_custom_flags while DSpark draft-tuning UI is active.
+    preserve_draft_tuning: isDsparkDraftTuningActive(),
   };
 }
 
@@ -1702,8 +1835,7 @@ async function init() {
     let s = await api('/settings');
     if (s.last_project_dir) $('projectDir').value = s.last_project_dir;
     if (s.last_backend) $('backendEngine').value = s.last_backend;
-    if (s.last_alias) $('alias').value = s.last_alias;
-    if (s.last_layers) $('layers').value = s.last_layers;
+    if (s.last_layers !== undefined) $('layers').value = s.last_layers;
     if (s.last_context) setContextValue(s.last_context);
     if (s.last_parallel && $('parallel')) $('parallel').value = String(s.last_parallel);
     updateTotalKvBadge();
@@ -1730,7 +1862,8 @@ async function init() {
     }
     if (s.last_mtp_mode && $('mtpMode')) $('mtpMode').value = s.last_mtp_mode === 'on' ? 'draft-mtp' : s.last_mtp_mode;
     if (s.last_spec_draft_n_max !== undefined && $('specDraftNMax')) $('specDraftNMax').value = s.last_spec_draft_n_max;
-    if (s.last_spec_draft_p_min !== undefined && $('specDraftPMin')) $('specDraftPMin').value = s.last_spec_draft_p_min;
+    // Number.isFinite: 0.0 is a valid --draft-p-min restore value (truthiness would drop it).
+    if (Number.isFinite(s.last_spec_draft_p_min) && $('specDraftPMin')) $('specDraftPMin').value = s.last_spec_draft_p_min;
     if (s.last_mmproj_mode && $('mmprojMode')) $('mmprojMode').value = s.last_mmproj_mode;
     if (s.last_ple_mode && $('pleMode')) $('pleMode').value = s.last_ple_mode;
     if (s.last_lazy_mode && $('lazyMode')) $('lazyMode').value = s.last_lazy_mode;
@@ -1751,11 +1884,19 @@ async function init() {
       sanitizeCustomFlagsInput();
     }
     onModelSelectionChange();
+    // Restore alias AFTER handlers: suggestAlias() inside onBackendChange/onModelSelectionChange would clobber it.
+    if (s.last_alias) $('alias').value = s.last_alias;
   } catch(e) {}
 }
 
 init();
-setInterval(() => { refreshStatus(); refreshHarnesses(); loadLogs(); }, 4000);
+// Guard-flag pause (not clearInterval) while unauthenticated: resume automatically once the gate clears.
+setInterval(() => {
+  if (_pollAuthRequired && !storedDashToken()) return;
+  refreshStatus();
+  refreshHarnesses();
+  loadLogs();
+}, 4000);
 </script>
 </body>
 </html>
