@@ -1,7 +1,7 @@
 import concurrent.futures
 from contextlib import asynccontextmanager
 import json, os, re, secrets, shlex, struct, subprocess, threading, time, urllib.request, urllib.parse, urllib.error, shutil, signal, uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 from fastapi import FastAPI, HTTPException, Request
@@ -41,7 +41,7 @@ from src.common.paths import (
     write_secret,
 )
 from src.common.binary_flags import FORBIDDEN_CUSTOM_FLAGS, get_binary_supported_flags, parse_and_sanitize_custom_flags, serialize_flags  # noqa: F401 (re-exported for llmcode.py parity + tests)
-from src.common.process import detect_terminal, spawn_in_terminal, kill_process_tree, register_role_pid, clear_role_pid, role_running
+from src.common.process import detect_terminal, spawn_in_terminal, kill_process_tree, register_role_pid, clear_role_pid, role_running, _quote_bin, _env_prefix
 from src.common.ssl_utils import get_ssl_context
 from src.common.rag import (
     RAG_CONTEXT_FILE,
@@ -303,22 +303,22 @@ def _wait_engine_ready(proc_ref, deploy_gen: Optional[int] = None, timeout: floa
     return False
 
 
-@asynccontextmanager
-def _clear_llmcode_secrets_and_revert(context_tag: str) -> None:
-    """C2 stop contract: clear api_key/agent.env/dash_token and revert global harness overrides (idempotent)."""
+def _clear_llmcode_secrets_and_revert(context_tag: str, clear_dash_token: bool = False) -> None:
+    """C2 stop contract: clear api_key/agent.env (and dash_token on shutdown) and revert global harness overrides (idempotent)."""
     try:
         revert_harness_configs(HOME)
     except Exception as exc:
         append_log(f'[{context_tag}] harness config revert failed: {exc}')
     clear_api_key()
-    for f in (DASH_TOKEN_FILE,):
+    if clear_dash_token:
         try:
-            if f.is_file():
-                f.unlink(missing_ok=True)
+            if DASH_TOKEN_FILE.is_file():
+                DASH_TOKEN_FILE.unlink(missing_ok=True)
         except Exception:
             pass
 
 
+@asynccontextmanager
 async def _lifespan(_app: FastAPI):
     global downloads, _poller_started, proc, log_handle
     sync_config()
@@ -367,7 +367,7 @@ async def _lifespan(_app: FastAPI):
                     pass
                 log_handle = None
         # C2: dashboard shutdown always reverts global harness configs and clears secrets, even with 0 live PIDs.
-        _clear_llmcode_secrets_and_revert('shutdown')
+        _clear_llmcode_secrets_and_revert('shutdown', clear_dash_token=True)
         clear_role_pid('dash')
 
 
@@ -1227,8 +1227,8 @@ def is_mtp_sidecar_name(name: str) -> bool:
 def models():
     found = []
     if MODEL_DIR.exists():
-        # P0-5: per-parent-dir split-shard census so shard 1 can report the summed size of all siblings.
-        shard_census: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        # P0-5: per-parent-dir split-shard census grouped by (parent, prefix, total) so shard 1 sums only its own siblings.
+        shard_census: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
         for p in sorted(MODEL_DIR.rglob('*.gguf')):
             try:
                 if not p.is_file():
@@ -1236,8 +1236,8 @@ def models():
             except Exception:
                 continue
             info = split_gguf_info(p.name)
-            if info and int(info[1]) <= int(info[2]):
-                shard_census.setdefault((str(p.parent), info[0]), []).append(
+            if info and 1 <= int(info[1]) <= int(info[2]):
+                shard_census.setdefault((str(p.parent), info[0], info[2]), []).append(
                     {'path': str(p), 'size_bytes': p.stat().st_size, 'idx': int(info[1])}
                 )
         for p in sorted(MODEL_DIR.rglob('*.gguf')):
@@ -1247,11 +1247,11 @@ def models():
                 is_dspark = p.name.lower().startswith('dspark-')
                 is_ple = is_ple_sidecar_name(p.name)
                 split_info = None if (is_mmproj or is_dspark or is_ple) else split_gguf_info(p.name)
-                is_split_shard = bool(split_info and int(split_info[1]) > 1 and int(split_info[1]) <= int(split_info[2]))
+                is_split_shard = bool(split_info and 1 < int(split_info[1]) <= int(split_info[2]))
                 is_mtp_sidecar = not (is_mmproj or is_dspark or is_ple or is_split_shard) and is_mtp_sidecar_name(p.name)
                 size_bytes = st.st_size
                 if split_info and int(split_info[1]) == 1:
-                    siblings = shard_census.get((str(p.parent), split_info[0]), [])
+                    siblings = shard_census.get((str(p.parent), split_info[0], split_info[2]), [])
                     summed = sum(s['size_bytes'] for s in siblings)
                     if summed > size_bytes:
                         size_bytes = summed
@@ -1357,6 +1357,63 @@ def build_context_extension_flags(backend: str, preset: str, orig_ctx: int = 0) 
                 flags.extend(['--yarn-orig-ctx', str(orig_ctx)])
         return flags
     return []
+
+
+def _record_ollama_registration_error(msg: str, deploy_gen: Optional[int] = None) -> None:
+    """Surfaces an Ollama registration failure in the engine log AND /api/status (never a silent success)."""
+    append_log(f'[ollama] ERROR: model registration failed: {msg}')
+    with lock:
+        if deploy_gen is not None and _deploy_generation != deploy_gen:
+            return
+        active = runtime_state.get('active')
+        if isinstance(active, dict):
+            active['registration_error'] = msg
+
+
+def _register_ollama_model(proc_ref, alias_name: str, num_parallel: int = 1, deploy_gen: Optional[int] = None) -> None:
+    """
+    P1-7: register the GGUF with a freshly started Ollama daemon OUTSIDE the global request lock.
+
+    Aborts when a newer start/stop supersedes this deploy (`deploy_gen` captured under `lock` before spawn)
+    or the engine exits early, and records failures via `_record_ollama_registration_error`.
+    """
+    gen_at_spawn = deploy_gen if deploy_gen is not None else _deploy_generation
+    modelfile_path = STORE / 'Modelfile'
+    env = build_binary_env(get_ollama_binary())
+    env['OLLAMA_HOST'] = f'127.0.0.1:{PORT}'
+    env['OLLAMA_NUM_PARALLEL'] = str(max(1, int(num_parallel)))
+    try:
+        ready = False
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            with lock:
+                if _deploy_generation != gen_at_spawn:
+                    append_log('[ollama] Registration aborted: deploy superseded.')
+                    return
+            try:
+                if proc_ref is not None and proc_ref.poll() is not None:
+                    _record_ollama_registration_error(f'engine exited (code {proc_ref.returncode}) before becoming ready', gen_at_spawn)
+                    return
+            except Exception:
+                pass
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{PORT}/api/tags', timeout=1):
+                    ready = True
+                    break
+            except Exception:
+                time.sleep(0.3)
+        if not ready:
+            _record_ollama_registration_error(f'Ollama did not become ready on 127.0.0.1:{PORT} within 15s', gen_at_spawn)
+            return
+        with lock:
+            if _deploy_generation != gen_at_spawn:
+                append_log('[ollama] Registration aborted before ollama create: deploy superseded.')
+                return
+        create_cmd = [str(get_ollama_binary()), 'create', alias_name, '-f', str(modelfile_path)]
+        subprocess.run(create_cmd, check=True, capture_output=True, timeout=120, env=env, **no_window_kwargs())
+        append_log('[ollama] Model registered with the local daemon.')
+    except Exception as e:
+        _record_ollama_registration_error(str(e), gen_at_spawn)
 
 
 def launch_backend_process(backend, path, params):
@@ -1500,9 +1557,13 @@ def launch_backend_process(backend, path, params):
     elif backend == 'ollama':
         if not ollama_bin.is_file():
             raise HTTPException(400, f'ollama binary not found at {ollama_bin}')
+        # P1-19: reject CR/LF so a crafted path cannot inject Modelfile directives (FROM/PARAMETER smuggling).
+        if isinstance(path, Path) and ('\r' in str(path) or '\n' in str(path)):
+            raise HTTPException(400, 'Model path must not contain carriage returns or newlines.')
         modelfile_path = STORE / 'Modelfile'
         modelfile_content = [
-            f"FROM {path}",
+            # P1-19: quote the FROM target so spaces/parens in model paths cannot break Modelfile parsing.
+            f'FROM "{Path(path).as_posix()}"',
             f"PARAMETER num_ctx {effective_ctx}",
             f"PARAMETER num_gpu {params.layers}",
             f"PARAMETER num_thread {params.threads}",
@@ -1514,8 +1575,8 @@ def launch_backend_process(backend, path, params):
         if getattr(params, 'reasoning', True):
             modelfile_content.append("PARAMETER think true")
         modelfile_path.write_text("\n".join(modelfile_content) + "\n", encoding='utf-8')
+        # P1-19: custom_args carry llama.cpp/koboldcpp semantics (flag names ollama serve rejects); never forward them.
         args = [str(ollama_bin), 'serve']
-        args.extend(custom_args)
 
     else:  # default llama.cpp
         if not server_bin.is_file():
@@ -1586,7 +1647,7 @@ def launch_backend_process(backend, path, params):
         # P0-6 fail CLOSED: fork-only flags are emitted only when the probe positively confirmed support.
         if ple_active and '--ple' in supported:
             args.extend(['--ple', str(sibling_ple['path'])])
-        lazy_wanted = ple_active or lazy_mode == 'on'
+        lazy_wanted = (ple_active and lazy_mode != 'off') or lazy_mode == 'on'
         if lazy_wanted and '--lazy-mode' in supported and not any('--lazy-mode' in a or a == '-lzm' for a in custom_args):
             args.extend(['--lazy-mode', lazy_mode])
         if lazy_wanted and not any('per_layer_token_embd' in a for a in custom_args) and ('-ot' in supported or '--override-tensor' in supported):
@@ -1648,27 +1709,6 @@ def launch_backend_process(backend, path, params):
     # C1/P0-1: record engine ownership so stop paths can verify (pid, create_time) before killing.
     register_role_pid('engine', proc.pid, exe=str(args[0]), port=PORT, host=bind_host)
 
-    if backend == 'ollama':
-        # Register model against the newly started Ollama daemon on 127.0.0.1:PORT
-        ollama_model_name = getattr(params, 'alias', 'ollama') or 'ollama'
-        modelfile_path = STORE / 'Modelfile'
-        ready = False
-        deadline = time.time() + 15.0
-        while time.time() < deadline and proc.poll() is None:
-            try:
-                with urllib.request.urlopen(f'http://127.0.0.1:{PORT}/api/tags', timeout=1):
-                    ready = True
-                    break
-            except Exception:
-                time.sleep(0.3)
-        if ready:
-            try:
-                create_cmd = [str(ollama_bin), 'create', ollama_model_name, '-f', str(modelfile_path)]
-                subprocess.run(create_cmd, check=True, capture_output=True, timeout=120, env=env, **no_window_kwargs())
-            except Exception as e:
-                append_log(f"[WARN] Failed to register model in Ollama: {e}")
-        else:
-            append_log(f"[WARN] Ollama server did not become ready on 127.0.0.1:{PORT} within 15s for model registration.")
     display_name = path.name if isinstance(path, Path) else str(path)
     runtime_state['active'] = {
         'backend': backend,
@@ -1712,10 +1752,18 @@ def launch_backend_process(backend, path, params):
         'mlx_max_tokens': int(getattr(params, 'mlx_max_tokens', 4096) or 4096),
         'mlx_draft_model': (getattr(params, 'mlx_draft_model', '') or '').strip(),
         'mlx_trust_remote_code': bool(getattr(params, 'mlx_trust_remote_code', False)),
-        'custom_flags': ' '.join(custom_args),
+        'custom_flags': serialize_flags(custom_args),
         'spec_auto_disabled': stripped_spec,
     }
     runtime_state['pid'] = proc.pid
+    if backend == 'ollama':
+        # P1-7: spawn background registration AFTER runtime_state['active'] is set and with deploy_gen captured under lock.
+        threading.Thread(
+            target=_register_ollama_model,
+            args=(proc, getattr(params, 'alias', 'ollama') or 'ollama', parallel_slots, _deploy_generation),
+            daemon=True,
+            name='ollama-register',
+        ).start()
     return args
 
 
@@ -1758,9 +1806,10 @@ def _sync_external_harnesses(
     """Starts LiteLLM proxy directly on deploy and syncs external Claude/Codex configs."""
     cfg = load_config()
     selected = set(get_selected_agents(cfg))
+    want_opencode = 'opencode' in selected or bool(cfg.get('agents', {}).get('opencode_installed'))
     want_claude = 'claude' in selected or bool(cfg.get('agents', {}).get('claude_installed'))
     want_codex = 'codex' in selected or bool(cfg.get('agents', {}).get('codex_installed'))
-    need_mlx_proxy = backend == 'mlx' and (lan_access or want_claude or want_codex)
+    need_mlx_proxy = backend == 'mlx' and (lan_access or want_opencode or want_claude or want_codex)
     if not (want_claude or want_codex or need_mlx_proxy):
         return
 
@@ -1796,7 +1845,17 @@ def _sync_external_harnesses(
             else:
                 proxy_url = ensure_litellm_proxy(f'http://127.0.0.1:{PORT}', PORT, alias, key)
         except Exception as exc:
+            append_log(f'[harness-sync] LiteLLM proxy start failed: {exc}')
             print(f'[harness-sync] LiteLLM proxy start failed: {exc}', flush=True)
+
+        # P1-8: if /api/stop superseded this deploy while ensure_litellm_proxy() was starting, stop the proxy immediately.
+        if proxy_url:
+            with lock:
+                stale_after_proxy = deploy_gen is not None and _deploy_generation != deploy_gen
+            if stale_after_proxy:
+                append_log('[harness-sync] Aborted: deploy superseded during proxy start; stopping orphaned proxy.')
+                stop_litellm_proxy()
+                return
 
     if want_claude and proxy_url:
         with lock:
@@ -2015,17 +2074,24 @@ def hf_download(d: Download):
         t.start()
         return {'ok': True, 'id': dl_id, 'message': 'MLX snapshot download started in background'}
 
-    if not d.filename.lower().endswith('.gguf') or '/' in d.filename or '\\' in d.filename or '..' in d.filename:
-        raise HTTPException(400, 'Invalid filename (must be GGUF filename without subdirectories)')
+    # P1-22: HF repos commonly nest large GGUFs in subfolders; allow clean relative POSIX paths but reject
+    # absolute paths, drive letters, backslashes, NUL bytes and any '..' component, then double-check containment.
+    rel_raw = (d.filename or '').strip()
+    if not rel_raw.lower().endswith('.gguf') or '\\' in rel_raw or '\x00' in rel_raw \
+            or rel_raw.startswith('/') or re.match(r'^[A-Za-z]:', rel_raw) \
+            or any(part == '..' for part in PurePosixPath(rel_raw).parts):
+        raise HTTPException(400, 'Invalid filename (GGUF file; clean relative subfolders allowed)')
 
-    dest_path = dest_dir / d.filename
+    dest_path = dest_dir / rel_raw
+    if not dest_path.resolve().is_relative_to(dest_dir.resolve()):
+        raise HTTPException(400, 'Invalid filename (path escapes destination directory)')
 
-    dl_id = f"{d.repo}:{d.filename}"
+    dl_id = f"{d.repo}:{rel_raw}"
     with downloads_lock:
         if dl_id in downloads and downloads[dl_id]['state'] == 'downloading':
             raise HTTPException(409, 'Download already running')
         downloads[dl_id] = {
-            'id': dl_id, 'repo': d.repo, 'filename': d.filename, 'format': 'gguf',
+            'id': dl_id, 'repo': d.repo, 'filename': rel_raw, 'format': 'gguf',
             'dest': str(dest_path), 'state': 'downloading',
             'received': 0, 'total': 0, 'speed_mb_s': 0,
             'started': datetime.now().isoformat(), 'error': None,
@@ -2035,8 +2101,10 @@ def hf_download(d: Download):
     def worker():
         try:
             dest_dir.mkdir(parents=True, exist_ok=True)
+            # P1-22: subfolder destinations need their parents created before the .part file lands.
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
             part_path = dest_path.with_suffix(dest_path.suffix + '.part')
-            url = f"https://huggingface.co/{d.repo}/resolve/main/{d.filename}"
+            url = f"https://huggingface.co/{d.repo}/resolve/main/{urllib.parse.quote(rel_raw, safe='/')}"
             req = urllib.request.Request(url, headers={'User-Agent': 'llmCode/1.0'})
             t0 = time.time()
             with urllib.request.urlopen(req, timeout=30, context=get_ssl_context()) as resp, open(part_path, 'wb') as f:
@@ -2266,6 +2334,8 @@ def launch_harness_by_id(harness_id: str, params: HarnessLaunch) -> Dict[str, An
     if not params.alias or params.alias in ('local-qwen', 'llamacpp', 'koboldcpp', 'ollama', 'mlx'):
         params.alias = std_alias
 
+    auto_started_proc = None
+    auto_started_gen: Optional[int] = None
     with lock:
         health = server_health()
         if health is None and not alive():
@@ -2273,14 +2343,21 @@ def launch_harness_by_id(harness_id: str, params: HarnessLaunch) -> Dict[str, An
             if not model_path:
                 raise HTTPException(400, 'No model selected and no last-used model found. Pick a model first.')
             path = safe_model_path(model_path, backend=params.backend)
+            auto_started_gen = next_deploy_generation()
             launch_backend_process(params.backend, path, params)
+            auto_started_proc = proc
+
+    if auto_started_proc is not None:
+        # P1-23: wait for bounded /health readiness before probing native endpoints or starting LiteLLM proxy.
+        _wait_engine_ready(auto_started_proc, auto_started_gen)
 
     params.project_dir = str(project)  # resolved absolute path persisted by the shared settings helper
     _persist_deploy_settings(params, model_path_override=params.model_path or load_settings().get('last_model_path', ''))
 
     rag_file = None
     if params.rag_enabled:
-        index_workspace(project)
+        # P1-9: harness-launch indexing must respect the same allowed-workspace-root confinement as /api/rag/*.
+        index_workspace(_safe_workspace_dir(str(project)))
         rag_file = RAG_CONTEXT_FILE
 
     cfg = sync_config()
@@ -2300,14 +2377,15 @@ def launch_harness_by_id(harness_id: str, params: HarnessLaunch) -> Dict[str, An
             oc_port = PORT + PROXY_PORT_OFFSET
         write_opencode_config(project, params.alias, oc_port, rag_context_file=rag_file, context_limit=params.context)
         oc_bin = cfg.get('agents', {}).get('opencode') or 'npx @opencode/cli@latest'
-        cmd = (f'"{oc_bin}"' if ' ' in str(oc_bin) and not str(oc_bin).startswith('npx ') else f'{oc_bin}') + ' --auto'
+        cmd = _quote_bin(oc_bin) + ' --auto'
         if params.restore_history:
             if params.session_id.strip():
                 cmd += f' --session {params.session_id.strip()}'
             else:
                 cmd += ' --continue'
-        os.environ['OPENCODE_DISABLE_CLAUDE_CODE_SKILLS'] = '1'
-        h_proc = spawn_in_terminal(cmd, cwd=project, title="OpenCode v2 CLI")
+        # P1-16: scope the skills-suppression env var to the spawned terminal session instead of leaking it
+        # into this server process's os.environ (which would affect every unrelated child we later spawn).
+        h_proc = spawn_in_terminal(_env_prefix({'OPENCODE_DISABLE_CLAUDE_CODE_SKILLS': '1'}) + cmd, cwd=project, title="OpenCode v2 CLI")
         opencode_proc = h_proc
 
     elif harness_id == 'claude':

@@ -66,18 +66,32 @@ FORBIDDEN_CUSTOM_FLAGS = {
 }
 
 
+def _unquote_win_token(tok: str) -> str:
+    """Strip matching outer quotes retained by shlex.split(..., posix=False) on standalone and --key="val" tokens."""
+    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+        return tok[1:-1]
+    if '=' in tok:
+        k, v = tok.split('=', 1)
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+            return f'{k}={v[1:-1]}'
+    return tok
+
+
 def parse_and_sanitize_custom_flags(raw_flags: str) -> List[str]:
     """Splits custom_flags with shlex and strips security-sensitive flag overrides.
 
     Why posix=(os.name != 'nt'): Windows paths use backslashes that POSIX shlex would eat as escapes;
-    quoting rules follow the target shell so tokens survive to argv unchanged on each platform.
+    matching outer quotes retained by posix=False are stripped so subprocess/list2cmdline won't double-escape them.
     """
     if not raw_flags or not raw_flags.strip():
         return []
+    is_win = os.name == 'nt'
     try:
-        tokens = shlex.split(raw_flags, posix=(os.name != 'nt'))
+        tokens = shlex.split(raw_flags, posix=(not is_win))
     except ValueError:
         tokens = (raw_flags or '').split()
+    if is_win:
+        tokens = [_unquote_win_token(t) for t in tokens]
     out: List[str] = []
     i = 0
     while i < len(tokens):

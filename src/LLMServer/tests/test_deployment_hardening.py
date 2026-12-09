@@ -43,19 +43,31 @@ class TestDeploymentHardening(unittest.TestCase):
         self.addCleanup(self._stack.close)
         cfg = self.root / 'config'
         cfg.mkdir(parents=True, exist_ok=True)
+        logs_dir = self.root / 'logs'
+        logs_dir.mkdir(parents=True, exist_ok=True)
         fake_home = self.root / 'home'
         fake_home.mkdir(parents=True, exist_ok=True)
         for target, path in (
+            ('src.common.paths.CONFIG_DIR', cfg),
+            ('src.common.paths.CONFIG_FILE', cfg / 'config.json'),
+            ('src.common.paths.API_KEY_FILE', cfg / 'api_key_default'),
+            ('src.common.paths.AGENT_ENV_FILE', cfg / 'agent.env'),
+            ('src.common.paths.DASH_TOKEN_FILE', cfg / 'dash_token'),
             ('src.common.harness_config.HARNESS_STATE_FILE', cfg / 'harness_state.json'),
             ('src.common.harness_config.MCP_SECRETS_FILE', cfg / 'mcp_secrets.json'),
             ('src.common.harness_config.API_KEY_FILE', cfg / 'api_key_default'),
-            ('src.common.paths.AGENT_ENV_FILE', cfg / 'agent.env'),
-            ('src.common.paths.DASH_TOKEN_FILE', cfg / 'dash_token'),
             ('src.common.process.PIDS_DIR', cfg / 'pids'),
             ('src.common.process.PID_FILE', cfg / 'llmserver.pid'),
             ('src.common.process.API_KEY_FILE', cfg / 'api_key_default'),
             ('src.common.process.AGENT_ENV_FILE', cfg / 'agent.env'),
             ('src.common.process.DASH_TOKEN_FILE', cfg / 'dash_token'),
+            ('src.LLMServer.app.STORE', cfg),
+            ('src.LLMServer.app.CONFIG_FILE', cfg / 'config.json'),
+            ('src.LLMServer.app.API_KEY_FILE', cfg / 'api_key_default'),
+            ('src.LLMServer.app.AGENT_ENV_FILE', cfg / 'agent.env'),
+            ('src.LLMServer.app.DASH_TOKEN_FILE', cfg / 'dash_token'),
+            ('src.LLMServer.app.LOG_FILE', logs_dir / 'llama-server.log'),
+            ('src.LLMServer.app.HOME', fake_home),
         ):
             self._stack.enter_context(patch(target, path))
 
@@ -175,6 +187,53 @@ class TestDeploymentHardening(unittest.TestCase):
         dest.mkdir()
         with self.assertRaises(ValueError):
             setup_binaries._safe_extract_zip(zip_path, dest)
+
+    def test_hf_download_filename_confinement_and_ollama_arg_isolation(self):
+        """P1-22: HF GGUF downloads accept only clean relative paths. P1-19: ollama never receives llama.cpp args."""
+        client = TestClient(server_app.app)
+
+        # Traversal / absolute / backslash / drive-letter filenames are rejected before any worker starts.
+        for bad in ('../evil.gguf', '/abs/model.gguf', '..\\win\\evil.gguf', 'sub/../../evil.gguf', 'C:/x/model.gguf'):
+            r = client.post('/api/hf/download', json={'repo': 'org/repo', 'filename': bad})
+            self.assertEqual(r.status_code, 400)
+
+        # ollama branch: quoted FROM path, no forwarded custom flags, deferred registration thread.
+        gguf_dir = self.root / 'models'
+        gguf_dir.mkdir(exist_ok=True)
+        store_dir = self.root / 'store'
+        store_dir.mkdir(exist_ok=True)  # production STORE (config/) always exists; keep Modelfile writes local.
+        model_path = (gguf_dir / 'demo.gguf').resolve()
+        model_path.write_bytes(b'GGUF')
+        fake_ollama = self.root / 'ollama.exe'
+        fake_ollama.write_bytes(b'MZ')
+
+        params = server_app.Deploy(path=str(model_path), backend='ollama', custom_flags='--cache-reuse 256 --host 0.0.0.0')
+        fake_proc = MagicMock()
+        fake_proc.pid = 42431
+        fake_proc.poll.return_value = None
+        with patch.object(server_app, 'get_ollama_binary', return_value=fake_ollama), \
+             patch.object(server_app, 'get_gguf_metadata', return_value={}), \
+             patch.object(server_app, 'STORE', self.root / 'store'), \
+             patch.object(server_app, 'LOG_FILE', self.root / 'engine.log'), \
+             patch.object(server_app, '_register_ollama_model') as reg_mock, \
+             patch('src.common.process.PIDS_DIR', self.root / 'pids_ollama'), \
+             patch('src.common.process.PID_FILE', self.root / 'llmserver.pid'), \
+             patch.object(server_app.subprocess, 'Popen', return_value=fake_proc), \
+             patch.object(server_app.time, 'sleep', return_value=None):
+            try:
+                args = server_app.launch_backend_process('ollama', model_path, params)
+            finally:
+                if server_app.log_handle is not None:
+                    server_app.log_handle.close()
+                    server_app.log_handle = None
+                server_app.proc = None
+
+        modelfile_text = (self.root / 'store' / 'Modelfile').read_text(encoding='utf-8')
+        self.assertIn(f'FROM "{model_path.as_posix()}"', modelfile_text)
+        # `ollama serve` gets NO custom flags, and registration is deferred to the background thread.
+        self.assertEqual(args[:2], [str(fake_ollama), 'serve'])
+        self.assertNotIn('--cache-reuse', args)
+        reg_mock.assert_called_once()
 
     def test_deploy_direct_merge_preserves_user_keys_and_reverts_exactly(self):
         """C3 deploy merge into the REAL global configs + C2 first-touch conditional revert."""
@@ -335,6 +394,44 @@ class TestDeploymentHardening(unittest.TestCase):
              patch.object(setup_binaries, '_prompt_choice', return_value='n'):
             self.assertFalse(setup_binaries.uninstall_all(repo_root=repo6, remove_models=True))
         self.assertTrue((repo6 / 'models' / 'demo.gguf').is_file())
+
+    def test_wave1_wave2_regression_guards(self):
+        """Verifies _lifespan async CM, tar absolute symlink block, _quote_bin space paths, and deploy_state bin/ hash."""
+        import io
+        import tarfile
+        from src.common.binary_flags import parse_and_sanitize_custom_flags
+        from src.common.process import _quote_bin
+        from src.build import deploy_state, setup_binaries
+
+        # 1. _lifespan is a valid async context manager (not bare async generator)
+        cm = server_app._lifespan(server_app.app)
+        self.assertTrue(hasattr(cm, '__aenter__') and hasattr(cm, '__aexit__'))
+
+        # 2. _safe_extract_tar rejects absolute symlinks on all Python versions
+        tar_path = self.root / 'evil.tar.gz'
+        with tarfile.open(tar_path, 'w:gz') as tf:
+            ti = tarfile.TarInfo('escape_link')
+            ti.type = tarfile.SYMTYPE
+            ti.linkname = '/etc/passwd'
+            tf.addfile(ti)
+        dest = self.root / 'tar_dest'
+        dest.mkdir()
+        with self.assertRaises(ValueError):
+            setup_binaries._safe_extract_tar(tar_path, dest)
+
+        # 3. _quote_bin preserves Windows paths containing spaces without splitting on the first space
+        with patch('src.common.process.os.name', 'nt'):
+            q = _quote_bin(r'C:\Program Files\nodejs\opencode.cmd')
+            self.assertEqual(q, r'"C:\Program Files\nodejs\opencode.cmd"')
+            self.assertEqual(_quote_bin('npx @opencode/cli@latest'), 'npx @opencode/cli@latest')
+
+        # 4. Windows custom_flags strips outer quotes while preserving backslashes
+        with patch('src.common.binary_flags.os.name', 'nt'):
+            toks = parse_and_sanitize_custom_flags(r'--chat-template-file "D:\My Models\t.jinja" --path /etc')
+            self.assertEqual(toks, ['--chat-template-file', r'D:\My Models\t.jinja'])
+
+        # 5. deploy_state.PRUNE_DIRS does not prune bin/llmCode.desktop.in
+        self.assertNotIn('bin', deploy_state.PRUNE_DIRS)
 
 
 if __name__ == '__main__':

@@ -6,14 +6,17 @@ venv-scoped CLI coding agent installer (opencode, claude, codex),
 and full uninstaller (`--uninstall`) across Windows, Linux, and macOS.
 """
 import getpass
+import hashlib
 import json
 import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -47,25 +50,50 @@ from src.common.process import stop_all_services
 from src.common.ssl_utils import get_ssl_context
 
 
+def _is_within_dir(target: Path, dest_resolved: Path) -> bool:
+    """True when `target` stays inside `dest_resolved`, comparing realpath() strings.
+
+    WHY: os.path.realpath normalizes '..' segments and resolves intermediate symlinks without
+    requiring the path to exist yet, so dangling/relative links cannot slip past the containment
+    check on any supported Python (3.10+), unlike is_relative_to() over an unresolved link or the
+    tarfile filter='data' safe-extract API which only exists from 3.12 onward.
+    """
+    resolved = os.path.realpath(str(target))
+    root = os.path.realpath(str(dest_resolved))
+    return resolved == root or resolved.startswith(root + os.sep)
+
+
 def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
     """Extracts a ZIP archive into dest_dir while blocking Zip Slip path traversal."""
-    dest_resolved = dest_dir.resolve()
+    dest_resolved = Path(os.path.realpath(str(dest_dir)))
     with zipfile.ZipFile(archive_path, 'r') as zf:
         for member in zf.infolist():
-            target = (dest_resolved / member.filename).resolve()
-            if not target.is_relative_to(dest_resolved):
+            # ZIP carries no link/device semantics; containment alone decides acceptance.
+            if not _is_within_dir(dest_resolved / member.filename, dest_resolved):
                 raise ValueError(f"Unsafe ZIP member path blocked: {member.filename}")
         zf.extractall(dest_resolved)
 
 
 def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
-    """Extracts a tar.gz archive into dest_dir while blocking Tar Slip path traversal."""
-    dest_resolved = dest_dir.resolve()
+    """Extracts a tar.gz archive into dest_dir while blocking Tar Slip and device/FIFO/socket abuse."""
+    dest_resolved = Path(os.path.realpath(str(dest_dir)))
     with tarfile.open(archive_path, 'r:gz') as tf:
         for member in tf.getmembers():
-            target = (dest_resolved / member.name).resolve()
-            if not target.is_relative_to(dest_resolved):
+            # WHY first: links/devices must be rejected before extractall() can act on them, and a
+            # link's own name is not the attack surface -- its target is (../../etc/passwd style).
+            if member.issym() or member.islnk():
+                link = Path(member.linkname)
+                if link.is_absolute():
+                    raise ValueError(f"Unsafe absolute TAR link target blocked: {member.name} -> {member.linkname}")
+                # Hardlink targets in tar are relative to archive root; symlink targets are relative to member's parent dir.
+                link_base = dest_resolved if member.islnk() else (dest_resolved / Path(member.name).parent)
+                if not _is_within_dir(link_base / link, dest_resolved):
+                    raise ValueError(f"Unsafe TAR link target blocked: {member.name} -> {member.linkname}")
+            elif member.ischr() or member.isblk() or member.isfifo():
+                raise ValueError(f"Unsafe TAR device/FIFO member blocked: {member.name}")
+            if not _is_within_dir(dest_resolved / member.name, dest_resolved):
                 raise ValueError(f"Unsafe TAR member path blocked: {member.name}")
+        # Pre-validation above is the guard; filter='data' stays as defense-in-depth where present.
         if sys.version_info >= (3, 12):
             tf.extractall(dest_resolved, filter='data')
         else:
@@ -842,13 +870,68 @@ def verify_and_install_requirements(reqs: List[Dict], non_interactive: bool = Fa
         return len(mandatory_missing) == 0
 
 
-def download_file(url: str, dest: Path) -> Path:
-    """Downloads a URL to dest with user-agent header."""
+def _compute_sha256(path: Path) -> str:
+    """Hashes a file in 1 MiB chunks so multi-GB release archives never need to fit in memory."""
+    digest = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _expected_sha256(dest: Path) -> str:
+    """Reads the expected digest from a sibling sha256sum.txt / <name>.sha256 sidecar, else ''.
+
+    WHY: release archives ship checksums next to the binaries; matching them locally (no extra
+    network fetch) catches truncated or tampered downloads before anything is extracted into bin/.
+    """
+    for sidecar in (dest.with_name('sha256sum.txt'), Path(str(dest) + '.sha256')):
+        if not sidecar.is_file():
+            continue
+        hashes = []
+        try:
+            lines = sidecar.read_text(encoding='utf-8', errors='replace').splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if parts and len(parts[0]) == 64 and all(c in '0123456789abcdefABCDEF' for c in parts[0]):
+                hashes.append((parts[0].lower(), Path(parts[-1]).name if len(parts) > 1 else ''))
+        named = next((h for h, n in hashes if n == dest.name), None)
+        if named:
+            return named
+        # Bare sidecar (single digest, no filename column) still pairs with the download beside it.
+        if len(hashes) == 1:
+            return hashes[0][0]
+    return ''
+
+
+def download_file(url: str, dest: Path, expected_sha256: str = '') -> Path:
+    """Downloads a URL to dest atomically (via .part + os.replace), verifying checksums when present."""
     print(f"Downloading {url} ...")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest.with_name(dest.name + '.part')
     req = urllib.request.Request(url, headers={'User-Agent': 'llmCode-Installer/1.0'})
-    with urllib.request.urlopen(req, timeout=60, context=get_ssl_context()) as resp, open(dest, 'wb') as f:
-        shutil.copyfileobj(resp, f)
+    try:
+        # WHY .part then replace: an interrupted download must never leave a half-written archive
+        # sitting at the final path where callers would treat it as complete and extract it.
+        with urllib.request.urlopen(req, timeout=60, context=get_ssl_context()) as resp, open(part_path, 'wb') as f:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+        raw_exp = (expected_sha256 or '').strip().lower()
+        if raw_exp.startswith('sha256:'):
+            raw_exp = raw_exp[len('sha256:'):].strip()
+        expected = raw_exp if (len(raw_exp) == 64 and all(c in '0123456789abcdef' for c in raw_exp)) else _expected_sha256(dest)
+        actual = _compute_sha256(part_path)
+        if expected and expected != actual:
+            raise ValueError(f"SHA-256 mismatch for {dest.name}: expected {expected}, got {actual}")
+        os.replace(part_path, dest)
+    except Exception:
+        part_path.unlink(missing_ok=True)
+        raise
     print(f"Saved to {dest}")
     return dest
 
@@ -1132,48 +1215,90 @@ def download_prebuilt_llama_cpp(accel: str) -> bool:
             'browser_download_url': f"https://github.com/ggml-org/llama.cpp/releases/download/{_FALLBACK_LLAMA_TAG}/{cudart_name}"
         }
 
-    # Clean stale DLLs/binaries in dest_dir before extracting so switching CPU -> CUDA replaces ggml DLLs cleanly
-    for stale in list(dest_dir.glob('*.dll')) + list(dest_dir.glob('*.so*')) + list(dest_dir.glob('*.dylib')) + list(dest_dir.glob('llama-*')):
-        if stale.is_file() or stale.is_symlink():
-            stale.unlink(missing_ok=True)
-
-    def _download_and_extract(asset_obj: Dict[str, Any]) -> bool:
-        archive_path = dest_dir / asset_obj['name']
+    def _download_and_extract(asset_obj: Dict[str, Any], stage_dir: Path) -> bool:
+        archive_path = stage_dir / asset_obj['name']
         try:
-            download_file(asset_obj['browser_download_url'], archive_path)
+            download_file(asset_obj['browser_download_url'], archive_path, expected_sha256=asset_obj.get('digest', ''))
         except Exception as e:
             print(f"Failed to download {asset_obj['browser_download_url']}: {e}")
             return False
         try:
             if archive_path.name.endswith('.zip'):
-                _safe_extract_zip(archive_path, dest_dir)
+                _safe_extract_zip(archive_path, stage_dir)
             elif archive_path.name.endswith(('.tar.gz', '.tgz')):
-                _safe_extract_tar(archive_path, dest_dir)
+                _safe_extract_tar(archive_path, stage_dir)
             return True
         finally:
             archive_path.unlink(missing_ok=True)
 
-    if cudart_asset:
-        print(f"Downloading companion CUDA runtime DLLs ({cudart_asset['name']})...")
-        if not _download_and_extract(cudart_asset) and plat == 'windows' and accel == 'cuda':
+    # Copy allow-lists only: llama/ggml runtime artifacts from the main archive plus every CUDA DLL
+    # shipped by the cudart companion (libcudart/libcublas on Linux). Unrelated co-located files are
+    # never overwritten, and nothing lands in dest_dir until BOTH archives extracted cleanly.
+    target_patterns = ('llama*', 'ggml*.dll', 'ggml*.so*', 'ggml*.dylib')
+    cudart_patterns = ('cublas*.dll', 'cudart*.dll', '*.dll', 'libcudart*', 'libcublas*')
+
+    # Stage OUTSIDE bin/<plat>/ so a failed download or traversal reject can never clobber the live
+    # engine dir; unrelated co-located files (koboldcpp.exe, ollama.exe, user data) survive. Created
+    # here rather than at entry so every path that can fail is covered by the finally cleanup below.
+    stage_root = Path(tempfile.mkdtemp(prefix='llmcode_llama_'))
+
+    try:
+        # Phase 1: stage BOTH archives and collect only allow-listed files. Nothing touches dest_dir yet,
+        # so a download or traversal-reject failure leaves the live engine directory exactly as found.
+        staged_files: List[Path] = []
+
+        if cudart_asset:
+            print(f"Downloading companion CUDA runtime DLLs ({cudart_asset['name']})...")
+            stage_dir = Path(tempfile.mkdtemp(prefix='llmcode_cudart_', dir=str(stage_root)))
+            if not _download_and_extract(cudart_asset, stage_dir):
+                return False
+            for pattern in cudart_patterns:
+                for staged in stage_dir.rglob(pattern):
+                    if staged.is_file() and not staged.is_symlink() and staged not in staged_files:
+                        staged_files.append(staged)
+
+        stage_dir = Path(tempfile.mkdtemp(prefix='llmcode_llama_', dir=str(stage_root)))
+        if not _download_and_extract(target_asset, stage_dir):
             return False
+        for pattern in target_patterns:
+            for staged in stage_dir.rglob(pattern):
+                if staged.is_file() and not staged.is_symlink() and staged not in staged_files:
+                    staged_files.append(staged)
 
-    if not _download_and_extract(target_asset):
+        # Phase 2: clear ONLY stale llama/ggml/cuda runtime artifacts, preserving co-located koboldcpp/ollama DLLs.
+        stale_patterns = (
+            'llama*', 'ggml*.dll', 'ggml*.so*', 'ggml*.dylib',
+            'cudart*.dll', 'cublas*.dll', 'mtmd*.dll', 'rpc*.dll',
+            'libllama*.so*', 'libllama*.dylib', 'libggml*.so*', 'libggml*.dylib',
+            'libcudart*', 'libcublas*',
+        )
+        for pat in stale_patterns:
+            for stale in dest_dir.glob(pat):
+                if stale.is_file() or stale.is_symlink():
+                    stale.unlink(missing_ok=True)
+
+        for staged in staged_files:
+            shutil.copy2(staged, dest_dir / staged.name)
+
+        if os.name != 'nt':
+            for pattern in ('llama-*', '*.so*', '*.dylib'):
+                for p in dest_dir.rglob(pattern):
+                    if p.is_file() and not p.is_symlink():
+                        try:
+                            p.chmod(0o755)
+                        except Exception:
+                            pass
+        _strip_macos_quarantine(dest_dir)
+
+        (dest_dir / 'llama_cpp.flavor').write_text(accel + '\n', encoding='utf-8')
+        print(f"Prebuilt llama.cpp ({accel}) installed in {dest_dir}")
+        return True
+    except Exception as e:
+        # A rejected member or copy failure must leave dest_dir exactly as it was found.
+        print(f"Failed to install prebuilt llama.cpp ({accel}): {e}")
         return False
-
-    if os.name != 'nt':
-        for pattern in ('llama-*', '*.so*', '*.dylib'):
-            for p in dest_dir.rglob(pattern):
-                if p.is_file() and not p.is_symlink():
-                    try:
-                        p.chmod(0o755)
-                    except Exception:
-                        pass
-    _strip_macos_quarantine(dest_dir)
-
-    (dest_dir / 'llama_cpp.flavor').write_text(accel + '\n', encoding='utf-8')
-    print(f"Prebuilt llama.cpp ({accel}) installed in {dest_dir}")
-    return True
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
 
 
 # ==============================================================================
@@ -1794,9 +1919,20 @@ def _ensure_litellm_proxy(venv_python: str) -> bool:
     return subprocess.run([venv_python, '-m', 'pip', 'install', '-q', '--no-warn-script-location', 'litellm[proxy]'], check=False).returncode == 0
 
 
+def _venv_uvx_path() -> Path:
+    """Absolute path of `uvx` inside the llm-dash .venv (Scripts/ on Windows, bin/ elsewhere).
+
+    WHY: harnesses are launched with an inherited PATH that often lacks the venv script directory, so a
+    bare `uvx` command string in a written MCP config silently fails to spawn; pinning the venv copy keeps
+    python-based MCP servers working. Callers fall back to the bare name when this file is absent.
+    """
+    return REPO_ROOT / 'src' / 'LLMServer' / '.venv' / ('Scripts/uvx.exe' if os.name == 'nt' else 'bin/uvx')
+
+
 def _ensure_uv_available(non_interactive: bool = False) -> Optional[str]:
     """Ensures `uvx` is available for Python-based MCP servers (`fetch`, `git`, `sqlite`, `pptx`, `repowise`)."""
-    uvx_exe = shutil.which('uvx')
+    venv_uvx = _venv_uvx_path()
+    uvx_exe = str(venv_uvx) if venv_uvx.is_file() else shutil.which('uvx')
     if uvx_exe:
         return uvx_exe
     print("\nuvx (`uv`) is required for Python-based MCP servers.")
@@ -1953,6 +2089,15 @@ def setup_mcp_servers(non_interactive: bool = False) -> Dict[str, Any]:
 
     if any(spec.get('command') == 'uvx' for spec in selected_servers.values()):
         _ensure_uv_available(non_interactive=non_interactive)
+
+    # Pin the venv's absolute uvx into only the entries handed to harness writers: those processes
+    # inherit a PATH that frequently lacks the venv script dir, so bare 'uvx' fails to spawn. The
+    # config.json copy persisted above keeps the portable spelling for machines without this venv.
+    venv_uvx = _venv_uvx_path()
+    if venv_uvx.is_file():
+        for entry in selected_servers.values():
+            if entry.get('command') == 'uvx':
+                entry['command'] = str(venv_uvx)
 
     user_home = Path.home()
 
@@ -2149,6 +2294,46 @@ def install_mlx_lm(upgrade: bool = False) -> bool:
 # ==============================================================================
 # Full Uninstaller (--uninstall)
 # ==============================================================================
+def _remove_tree_readonly(target: Path) -> List[Path]:
+    """Removes `target` recursively, retrying entries blocked by the Windows read-only bit.
+
+    WHY: git object packs (.git/objects/pack/*) ship read-only and shutil.rmtree(ignore_errors=True)
+    hides that, so an uninstall can report success while directories survive on disk. Failures are
+    returned rather than swallowed; 3.12 renamed rmtree's onerror callback to onexc with a different
+    signature (bare exception instead of exc_info), hence the explicit version branch below.
+    Returns every path that could not be removed, plus what is still inside `target`.
+    """
+    failures: List[Path] = []
+
+    def _clear_and_retry(func: Any, path: str) -> None:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+
+    if sys.version_info >= (3, 12):
+        # onexc(func, path, exc) -- Python 3.12+ only; exc is unused because the retry is unconditional.
+        def _on_exc(func: Any, path: str, exc: BaseException) -> None:
+            try:
+                _clear_and_retry(func, path)
+            except OSError:
+                failures.append(Path(str(path)))
+
+        shutil.rmtree(target, onexc=_on_exc)
+    else:
+        # onerror(func, path, exc_info) -- Python 3.10/3.11 spelling; exc_info likewise unused.
+        def _on_error(func: Any, path: str, exc_info: Tuple[type, BaseException, Any]) -> None:
+            try:
+                _clear_and_retry(func, path)
+            except OSError:
+                failures.append(Path(str(path)))
+
+        shutil.rmtree(target, onerror=_on_error)
+
+    if target.exists():
+        leftovers = sorted(target.iterdir()) if target.is_dir() else [target]
+        failures.extend(leftovers or [target])
+    return failures
+
+
 def uninstall_all(
     repo_root: Optional[Path] = None,
     non_interactive: bool = False,
@@ -2234,10 +2419,11 @@ def uninstall_all(
     if delete_models:
         dirs_to_remove.append(root / 'models')
 
+    locked_paths: List[Path] = []
     for d in dirs_to_remove:
         if d.exists():
             print(f"Removing {d} ...")
-            shutil.rmtree(d, ignore_errors=True)
+            locked_paths.extend(_remove_tree_readonly(d))
 
     # 2. Remove standalone binaries inside bin/ while keeping .desktop and .svg assets
     bin_dir = root / 'bin'
@@ -2245,13 +2431,33 @@ def uninstall_all(
         for item in bin_dir.iterdir():
             if item.name not in ('llmCode.desktop', 'llmCode.desktop.in', 'llmCode.svg'):
                 if item.is_dir() and not item.is_symlink():
-                    shutil.rmtree(item, ignore_errors=True)
+                    locked_paths.extend(_remove_tree_readonly(item))
                 else:
-                    item.unlink(missing_ok=True)
+                    try:
+                        item.unlink(missing_ok=True)
+                    except PermissionError:
+                        try:
+                            os.chmod(item, stat.S_IWRITE)
+                            item.unlink(missing_ok=True)
+                        except OSError:
+                            locked_paths.append(str(item))
+                    except OSError:
+                        locked_paths.append(str(item))
 
     # Recreate empty models, config, logs folders so repo structure stays clean
     for empty_d in (root / 'models', root / 'config', root / 'logs'):
         empty_d.mkdir(parents=True, exist_ok=True)
+
+    locked_unique = sorted(set(locked_paths))
+    if locked_unique:
+        # WHY fail loudly: a half-removed tree leaves running engines and stale DLLs behind, so the
+        # caller must see a non-zero exit instead of a success message.
+        print("\nWARNING: these paths could not be removed (locked or read-only):", file=sys.stderr)
+        for path in locked_unique[:20]:
+            print(f"  - {path}", file=sys.stderr)
+        if len(locked_unique) > 20:
+            print(f"  ... and {len(locked_unique) - 20} more", file=sys.stderr)
+        return False
 
     if delete_models:
         print("llmCode completely uninstalled (including models/).")
@@ -2399,7 +2605,7 @@ def main(non_interactive: bool = False, uninstall: bool = False, remove_models: 
 
 
 if __name__ == '__main__':
-    non_int = '--non-interactive' in sys.argv or '-y' in sys.argv
+    non_int = '--non-interactive' in sys.argv or '-y' in sys.argv or '--yes' in sys.argv
     uninst = '--uninstall' in sys.argv
     rm_models = '--full' in sys.argv or '--remove-models' in sys.argv
     sys.exit(0 if main(non_interactive=non_int, uninstall=uninst, remove_models=rm_models) is not False else 1)

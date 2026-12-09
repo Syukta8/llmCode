@@ -58,17 +58,29 @@ class TestHarnessIntegration(unittest.TestCase):
         self.addCleanup(self._stack.close)
         cfg = self.tmp_dir / 'config'
         cfg.mkdir(parents=True, exist_ok=True)
+        logs_dir = self.tmp_dir / 'logs'
+        logs_dir.mkdir(parents=True, exist_ok=True)
         for target, path in (
+            ('src.common.paths.CONFIG_DIR', cfg),
+            ('src.common.paths.CONFIG_FILE', cfg / 'config.json'),
+            ('src.common.paths.API_KEY_FILE', cfg / 'api_key_default'),
+            ('src.common.paths.AGENT_ENV_FILE', cfg / 'agent.env'),
+            ('src.common.paths.DASH_TOKEN_FILE', cfg / 'dash_token'),
             ('src.common.harness_config.HARNESS_STATE_FILE', cfg / 'harness_state.json'),
             ('src.common.harness_config.MCP_SECRETS_FILE', cfg / 'mcp_secrets.json'),
             ('src.common.harness_config.API_KEY_FILE', cfg / 'api_key_default'),
-            ('src.common.paths.AGENT_ENV_FILE', cfg / 'agent.env'),
-            ('src.common.paths.DASH_TOKEN_FILE', cfg / 'dash_token'),
             ('src.common.process.PIDS_DIR', cfg / 'pids'),
             ('src.common.process.PID_FILE', cfg / 'llmserver.pid'),
             ('src.common.process.API_KEY_FILE', cfg / 'api_key_default'),
             ('src.common.process.AGENT_ENV_FILE', cfg / 'agent.env'),
             ('src.common.process.DASH_TOKEN_FILE', cfg / 'dash_token'),
+            ('src.LLMServer.app.STORE', cfg),
+            ('src.LLMServer.app.CONFIG_FILE', cfg / 'config.json'),
+            ('src.LLMServer.app.API_KEY_FILE', cfg / 'api_key_default'),
+            ('src.LLMServer.app.AGENT_ENV_FILE', cfg / 'agent.env'),
+            ('src.LLMServer.app.DASH_TOKEN_FILE', cfg / 'dash_token'),
+            ('src.LLMServer.app.LOG_FILE', logs_dir / 'llama-server.log'),
+            ('src.LLMServer.app.HOME', self.home_dir),
         ):
             self._stack.enter_context(patch(target, path))
         self.client = TestClient(app)
@@ -350,11 +362,11 @@ class TestHarnessIntegration(unittest.TestCase):
         self.assertNotIn('ANTHROPIC_API_KEY', parsed['env'])
         self.assertEqual(parsed['env']['ANTHROPIC_BASE_URL'], 'http://127.0.0.1:8180')
 
-        # Setup-time sync (opencode only) touches nothing for claude/codex selection paths...
+        # Setup-time sync (opencode only) writes opencode_mcp ONLY and touches nothing for claude/codex...
         isolated_home = self.tmp_dir / 'opencode_only_home'
         isolated_home.mkdir(parents=True, exist_ok=True)
         res = setup_all_agent_configs(home=isolated_home, selected_agents=['opencode'])
-        self.assertEqual(res, {})
+        self.assertEqual(set(res.keys()), {'opencode_mcp'})
         self.assertFalse((isolated_home / '.claude').exists())
         self.assertFalse((isolated_home / '.codex').exists())
 

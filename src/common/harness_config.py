@@ -880,7 +880,7 @@ def write_codex_default_config(
         except Exception as exc:
             raise ValueError(f'refusing to overwrite unparseable TOML at {cfg}: {exc}') from exc
 
-    previous = _snapshot_codex_root(cfg, list(root_updates.keys()), f'model_providers.{CODEX_PROFILE}')
+    previous = _snapshot_codex_root(cfg, list(root_updates.keys()), f'providers.{CODEX_PROFILE}')
 
     new_text = _merge_codex_root(original_text, root_updates, provider_block)
     if toml_mod is not None and new_text.strip():
@@ -1069,8 +1069,10 @@ def write_opencode_config(
     using the official OpenCode v2 schema (providers, permissions array, mcp.servers map). User keys are
     preserved; JSONC comments survive via text-level surgical editing of llmCode-owned keys only.
     """
-    cfg_path = config_path if config_path is not None else GLOBAL_OPENCODE_CONFIG
-    base_home = home if home is not None else Path.home()
+    cfg_path = config_path if config_path is not None else (
+        Path(home) / '.config' / 'opencode' / 'opencode.jsonc' if home is not None else GLOBAL_OPENCODE_CONFIG
+    )
+    base_home = Path(home) if home is not None else Path.home()
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
 
     original_text = cfg_path.read_text(encoding='utf-8') if cfg_path.is_file() else ''
@@ -1233,20 +1235,13 @@ def write_opencode_mcp_config(
     Preserves the user's providers/model/permissions/instructions and any non-catalogue MCP servers;
     accepts an explicit `home` so tests and multi-user installs never touch the real home directory.
     """
-    cfg_path = config_path if config_path is not None else GLOBAL_OPENCODE_CONFIG
-    base_home = Path(home) if home is not None else Path.home()
-    del base_home  # retained for signature symmetry with deploy-time writer
+    cfg_path = config_path if config_path is not None else (
+        Path(home) / '.config' / 'opencode' / 'opencode.jsonc' if home is not None else GLOBAL_OPENCODE_CONFIG
+    )
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
 
     original_text = cfg_path.read_text(encoding='utf-8') if cfg_path.is_file() else ''
-    data: Dict[str, Any] = {}
-    if original_text.strip():
-        try:
-            parsed = json.loads(_strip_jsonc_comments(original_text))
-            if isinstance(parsed, dict):
-                data = parsed
-        except Exception:
-            data = {}
+    data = _read_jsonc_object(cfg_path) if original_text.strip() else {}
 
     mcp_root = data.setdefault('mcp', {})
     servers_map = mcp_root.get('servers')
@@ -1344,17 +1339,62 @@ def cleanup_agent_configs(
     # 2. Remove legacy isolated files/shims from pre-C3 versions.
     cleaned.extend(remove_legacy_llmcode_artifacts(home=base, venv_dir=venv_dir))
 
-    # 3. Strip llmCode Tier-2 MCP entries + secrets file (setup wrote them under user consent).
-    try:
-        if MCP_SECRETS_FILE.is_file():
-            MCP_SECRETS_FILE.unlink(missing_ok=True)
-            cleaned.append(str(MCP_SECRETS_FILE))
-    except Exception as exc:
-        print(f'WARNING: failed to remove {MCP_SECRETS_FILE}: {exc}', file=sys.stderr)
+    # 3. Strip llmCode Tier-2 MCP entries from harness configs + remove secrets file.
+    tier2_names = {k for k, v in DEFAULT_MCP_CATALOG.items() if v.get('tier') == 2}
+    if tier2_names:
+        # Claude (~/.claude.json)
+        claude_mcp = base / '.claude.json'
+        if claude_mcp.is_file():
+            try:
+                cdata = json.loads(claude_mcp.read_text(encoding='utf-8'))
+                if isinstance(cdata, dict) and isinstance(cdata.get('mcpServers'), dict):
+                    removed_any = False
+                    for t2 in tier2_names:
+                        if t2 in cdata['mcpServers']:
+                            cdata['mcpServers'].pop(t2, None)
+                            removed_any = True
+                    if removed_any:
+                        with _harness_io_lock:
+                            _atomic_write_text(claude_mcp, json.dumps(cdata, indent=2) + '\n')
+                        cleaned.append(str(claude_mcp))
+            except Exception:
+                pass
+        # OpenCode (~/.config/opencode/opencode.jsonc)
+        oc_cfg = base / '.config' / 'opencode' / 'opencode.jsonc'
+        if oc_cfg.is_file():
+            try:
+                odata = _read_jsonc_object(oc_cfg)
+                smap = (odata.get('mcp') or {}).get('servers')
+                if isinstance(smap, dict):
+                    removed_any = False
+                    for t2 in tier2_names:
+                        if t2 in smap:
+                            smap.pop(t2, None)
+                            removed_any = True
+                    if removed_any:
+                        with _harness_io_lock:
+                            _atomic_write_text(oc_cfg, json.dumps(odata, indent=2) + '\n')
+                        cleaned.append(str(oc_cfg))
+            except Exception:
+                pass
 
-    # 4. Clear local credentials (C2): api_key + agent.env; dash_token cleared by stop flows too.
+    cfg_root = Path(config_dir) if config_dir is not None else None
+    mcp_sec = (cfg_root / MCP_SECRETS_FILE.name) if cfg_root is not None else MCP_SECRETS_FILE
+    try:
+        if mcp_sec.is_file():
+            mcp_sec.unlink(missing_ok=True)
+            cleaned.append(str(mcp_sec))
+    except Exception as exc:
+        print(f'WARNING: failed to remove {mcp_sec}: {exc}', file=sys.stderr)
+
+    # 4. Clear local credentials (C2): api_key + agent.env + dash_token (scoped to config_dir when provided).
     from src.common.paths import AGENT_ENV_FILE, DASH_TOKEN_FILE
-    for f in (API_KEY_FILE, AGENT_ENV_FILE, DASH_TOKEN_FILE):
+    cred_files = (
+        ((cfg_root / API_KEY_FILE.name), (cfg_root / AGENT_ENV_FILE.name), (cfg_root / DASH_TOKEN_FILE.name))
+        if cfg_root is not None
+        else (API_KEY_FILE, AGENT_ENV_FILE, DASH_TOKEN_FILE)
+    )
+    for f in cred_files:
         try:
             if f.is_file():
                 f.unlink(missing_ok=True)
@@ -1383,6 +1423,8 @@ def setup_all_agent_configs(
         print(f'Migrated legacy llmCode config artifacts (removed {len(cleaned)} file(s)).')
 
     selected_list = selected_agents if selected_agents is not None else get_selected_agents()
+    if 'opencode' in selected_list:
+        results['opencode_mcp'] = write_opencode_mcp_config(user_home)
     if 'claude' in selected_list:
         results['claude_mcp'] = write_claude_mcp_config(user_home)
     if 'codex' in selected_list:

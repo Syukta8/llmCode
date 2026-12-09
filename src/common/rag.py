@@ -97,6 +97,13 @@ def index_workspace(project_dir: Path, chunk_lines: int = 70, overlap_lines: int
             fpath = Path(root) / fname
             if _is_sensitive_file(fpath) or fpath.suffix.lower() not in INDEXABLE_EXTENSIONS:
                 continue
+            # P1-9: skip symlinked files that resolve outside project_dir so indexing never reads content
+            # from beyond the workspace boundary (also covers broken links and Windows junction targets).
+            try:
+                if not fpath.resolve().is_relative_to(project_dir):
+                    continue
+            except Exception:
+                continue
             try:
                 st = fpath.stat()
                 # Skip files larger than 512 KB or empty

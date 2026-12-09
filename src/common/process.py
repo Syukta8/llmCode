@@ -10,6 +10,7 @@ PID owned by an unrelated host process is never signalled. There are deliberatel
 system-wide sweeps (`taskkill /IM`, WMI `Win32_Process`, `pgrep -f`): killing processes
 we do not own is unacceptable on shared machines.
 """
+import base64
 import ctypes
 import json
 import os
@@ -18,6 +19,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -50,6 +52,66 @@ def detect_terminal() -> Optional[str]:
         return None
 
 
+def _quote_bin(bin_spec: str) -> str:
+    """
+    Quote the executable portion of a command spec (`P1-16`).
+
+    Handles both multi-token specs (e.g. `npx @opencode/cli@latest`) and absolute paths containing spaces
+    (e.g. `C:\\Program Files\\nodejs\\opencode.cmd`) without splitting the path on its spaces.
+    """
+    spec = str(bin_spec).strip()
+    if not spec:
+        return spec
+    if spec.lower().startswith('npx '):
+        return spec
+    if os.name == 'nt':
+        # Already quoted or path with spaces/metachars: quote the entire executable path.
+        if (spec.startswith('"') and spec.endswith('"')) or (spec.startswith("'") and spec.endswith("'")):
+            return spec
+        if Path(spec).exists() or '\\' in spec or '/' in spec:
+            return f'"{spec}"'
+        return f'"{spec}"' if any(c in spec for c in (' ', '&', '|', '(', ')', '^', '%')) else spec
+    if Path(spec).exists() or '/' in spec:
+        return shlex.quote(spec)
+    head, _, rest = spec.partition(' ')
+    quoted_head = shlex.quote(head)
+    return f'{quoted_head} {rest}' if rest else quoted_head
+
+
+def _env_prefix(vars_map: Dict[str, str]) -> str:
+    """
+    Build a platform-correct environment prefix for a terminal command line (`P1-16`).
+
+    Injecting env vars into OUR process (os.environ) would leak them to every unrelated child we spawn;
+    prefixing the spawned shell line scopes them to that single terminal session.
+    """
+    if not vars_map:
+        return ''
+    if os.name == 'nt':
+        parts = ' & '.join(f'set "{k}={v}"' for k, v in vars_map.items())
+        return f'{parts} & '
+    parts = ' '.join(f'{k}={shlex.quote(str(v))}' for k, v in vars_map.items())
+    return f'env {parts} '
+
+
+def _write_term_script(cwd_str: str, command_str: str) -> str:
+    """
+    Writes the terminal payload to a per-spawn temp .cmd (CRLF batch) and returns its path.
+
+    Keeping the command line inside a file means no argv element ever carries embedded quotes -
+    exactly what used to corrupt quoted binary paths when they were re-parsed through nested
+    cmd.exe layers (`P1-16`). The script self-deletes once the interactive command exits; if the
+    terminal is killed, the stray temp file is cleaned by the OS temp policy.
+    """
+    fd, tmp_cmd = tempfile.mkstemp(prefix='llmcode_term_', suffix='.cmd')
+    with os.fdopen(fd, 'w', encoding='utf-8', newline='') as tf:
+        tf.write('@echo off\r\n')
+        tf.write(f'cd /d "{cwd_str}"\r\n')
+        tf.write(command_str.rstrip('\r\n') + '\r\n')
+        tf.write('set "SELF=%~f0"\r\nif exist "%SELF%" del /q "%SELF%" >nul 2>&1\r\n')
+    return tmp_cmd
+
+
 def spawn_in_terminal(command_str: str, cwd: Path, title: str = "llmCode") -> subprocess.Popen:
     """
     Launch an interactive command inside a new terminal window across Windows, macOS, and Linux.
@@ -62,15 +124,27 @@ def spawn_in_terminal(command_str: str, cwd: Path, title: str = "llmCode") -> su
     cwd_str = str(cwd.resolve())
 
     if os.name == 'nt':
+        # P1-16: command_str carries embedded quotes (quoted binary paths); passing it through raw CreateProcess
+        # argument joining corrupts the payload. The line now lives in a per-spawn temp .cmd (CRLF, self-deleting),
+        # or - for PowerShell hosts - inside a UTF-16LE -EncodedCommand; either way no argv element is re-parsed
+        # by an intermediate shell.
+        tmp_cmd = _write_term_script(cwd_str, command_str)
         if terminal.lower() == 'wt.exe':
-            args = ['wt.exe', '-d', cwd_str, 'cmd.exe', '/k', command_str]
+            args = ['wt.exe', '-d', cwd_str, 'cmd.exe', '/k', tmp_cmd]
             return subprocess.Popen(args, cwd=cwd_str)
         elif terminal.lower() == 'powershell.exe':
-            ps_cwd = cwd_str.replace("'", "''")
-            args = ['powershell.exe', '-NoExit', '-Command', f"Set-Location -LiteralPath '{ps_cwd}'; cmd.exe /k \"{command_str}\""]
+            # -EncodedCommand carries the whole line as UTF-16LE base64: no PS/CreateProcess quote escaping applies.
+            inner = (
+                f"Set-Location -LiteralPath '{cwd_str.replace(chr(39), chr(39) * 2)}'; "
+                f'cmd.exe /k "{tmp_cmd}"'
+            )
+            encoded = base64.b64encode(inner.encode('utf-16-le')).decode('ascii')
+            args = ['powershell.exe', '-NoExit', '-EncodedCommand', encoded]
             return subprocess.Popen(args, cwd=cwd_str)
         else:
-            args = ['cmd.exe', '/c', 'start', title, '/D', cwd_str, 'cmd.exe', '/k', command_str]
+            # Ensure title contains a space so list2cmdline wraps it in quotes and `cmd start` treats it as window title.
+            safe_title = title if ' ' in title else f'{title} '
+            args = ['cmd.exe', '/c', 'start', safe_title, '/D', cwd_str, 'cmd.exe', '/k', tmp_cmd]
             return subprocess.Popen(args, cwd=cwd_str)
 
     elif sys.platform == 'darwin':
@@ -243,14 +317,20 @@ def register_role_pid(role: str, pid: int, create_time=None, exe: str = '', port
         'host': host or '',
         'recorded_at': time.time(),
     }
+    tmp_path: Optional[Path] = None
     try:
-        fd, tmp_str = __import__('tempfile').mkstemp(prefix=f'.{role}.', suffix='.tmp', dir=str(PIDS_DIR))
+        fd, tmp_str = tempfile.mkstemp(prefix=f'.{role}.', suffix='.tmp', dir=str(PIDS_DIR))
         tmp_path = Path(tmp_str)
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump(payload, f)
         os.replace(tmp_path, _pid_file_for(role))
         return True
     except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
         return False
 
 

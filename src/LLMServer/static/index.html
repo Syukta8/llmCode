@@ -817,6 +817,7 @@ function ensureAuthPrompt() {
     _pollAuthRequired = false;
     overlay.remove();
     _authPromptOpen = false;
+    try { await init(); } catch (e) {}
   }
 }
 
@@ -1101,13 +1102,14 @@ async function loadModels() {
       if (m.sibling_dspark) metaLabel += ' · DSpark';
       if (m.nextn_predict_layers > 0) metaLabel += ' · MTP';
       if (m.sibling_mmproj) metaLabel += ' · Vision';
-      if (m.mtp_sidecar || m.ple) metaLabel += ' · Engram';
+      if (m.sibling_ple || m.ple) metaLabel += ' · Engram';
+      if (m.mtp_sidecar) metaLabel += ' · MTP Sidecar';
       size.textContent = metaLabel;
       let btn = document.createElement('button');
       btn.className = 'subtle';
-      btn.textContent = m.mmproj ? 'Projector' : (m.dspark ? 'DSpark Draft' : (m.mtp_sidecar || m.split_shard) ? 'Sidecar / Shard' : 'Select');
+      btn.textContent = m.mmproj ? 'Projector' : (m.dspark ? 'DSpark Draft' : (m.ple ? 'Engram/PLE' : (m.mtp_sidecar || m.split_shard) ? 'Sidecar / Shard' : 'Select'));
       // Split shards + MTP/Engram sidecars are inert: no per-model action for them.
-      btn.disabled = Boolean(m.mmproj) || Boolean(m.dspark) || Boolean(m.mtp_sidecar) || Boolean(m.split_shard);
+      btn.disabled = Boolean(m.mmproj) || Boolean(m.dspark) || Boolean(m.ple) || Boolean(m.mtp_sidecar) || Boolean(m.split_shard);
       btn.onclick = () => {
         if (m.format === 'mlx' && $('mlxBackendOpt') && !$('mlxBackendOpt').disabled && $('backendEngine').value !== 'mlx') {
           $('backendEngine').value = 'mlx';
@@ -1197,7 +1199,7 @@ function sanitizeCustomFlagsInput() {
     }
     out.push(t);
   }
-  el.value = out.join(' ');
+  el.value = out.map(t => /\s/.test(t) ? '"' + t.replace(/"/g, '\\"') + '"' : t).join(' ');
 }
 
 function onModelSelectionChange() {

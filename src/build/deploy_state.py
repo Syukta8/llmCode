@@ -14,22 +14,38 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-from src.common.paths import DEPLOY_STATE_FILE, REPO_ROOT
+from src.common.paths import REPO_ROOT, _atomic_write_json
 
-# Map glob patterns relative to REPO_ROOT to execution steps
+# Map glob patterns relative to REPO_ROOT to execution steps. Order matters only for readability:
+# the mapper collects EVERY matching rule's step, so narrow rules are listed before wildcards.
 COMPONENT_RULES: List[Tuple[str, str]] = [
     ('setup.sh', 'full'),
     ('setup.bat', 'full'),
     ('llmcode.py', 'full'),
+    # P1-13: deploy_state itself drives step selection - a change here invalidates incremental logic.
+    ('src/build/deploy_state.py', 'full'),
     ('src/LLMServer/requirements.txt', 'pip'),
     ('src/build/setup_binaries.py', 'engines'),
     ('src/common/paths.py', 'config_sync'),
+    # P1-13: harness_config drives the global config merge; treat edits as a config-sync trigger.
+    ('src/common/harness_config.py', 'config_sync'),
     ('src/LLMServer/**', 'restart_dashboard'),
     ('src/common/**', 'restart_dashboard'),
     ('bin/llmCode.desktop.in', 'desktop_entry'),
 ]
 
 WATCHED_PATTERNS = [rule[0] for rule in COMPONENT_RULES]
+
+# P1-13: directories skipped entirely by os.walk (in-place dirs[:] prune) - heavy trees whose contents can
+# never match a watched pattern, so hashing them only wastes time and pollutes the fallback diff.
+PRUNE_DIRS = {
+    '.git', '.venv', 'venv', '__pycache__', 'models', 'logs',
+    'node_modules', 'llama.cpp', 'koboldcpp', 'ollama',
+    'windows', 'linux', 'macos', 'ollama_dist', 'mlx-venv',
+}
+
+# P1-13: test-only subtrees never require a dashboard restart on their own.
+TESTS_EXCLUSION_PREFIXES = ('src/LLMServer/tests/',)
 
 
 def get_git_head_sha(repo_root: Path = REPO_ROOT) -> Optional[str]:
@@ -67,12 +83,11 @@ def hash_file(file_path: Path) -> Optional[str]:
 def collect_file_hashes(repo_root: Path = REPO_ROOT) -> Dict[str, str]:
     """Hashes all watched component files across the repository."""
     hashes: Dict[str, str] = {}
-    for root, _, files in os.walk(repo_root):
-        rel_root = Path(root).relative_to(repo_root)
-        if any(part in ('.git', '.venv', 'venv', '__pycache__', 'models', 'logs') for part in rel_root.parts):
-            continue
+    for root, dirs, files in os.walk(repo_root):
+        # P1-13: prune heavy/irrelevant trees IN PLACE so os.walk never descends into them.
+        dirs[:] = [d for d in dirs if d not in PRUNE_DIRS]
         for file in files:
-            rel_file = (rel_root / file).as_posix()
+            rel_file = (Path(root).relative_to(repo_root) / file).as_posix()
             if any(fnmatch.fnmatch(rel_file, pattern) for pattern in WATCHED_PATTERNS):
                 full_path = repo_root / rel_file
                 f_hash = hash_file(full_path)
@@ -102,8 +117,8 @@ def save_deploy_state(repo_root: Path = REPO_ROOT) -> Dict:
         'file_hashes': collect_file_hashes(repo_root),
         'timestamp': datetime.now().isoformat(timespec='seconds'),
     }
-    with open(state_file, 'w', encoding='utf-8') as f:
-        json.dump(state, f, indent=2)
+    # P1-13: atomic write - a crash mid-dump must not leave a truncated deploy_state.json behind.
+    _atomic_write_json(state_file, state)
     return state
 
 
@@ -121,9 +136,10 @@ def _git_changed_files(old_sha: str, repo_root: Path) -> Optional[List[str]]:
         if cat_proc.returncode != 0:
             return None
 
-        # Committed changes between old_sha and HEAD
+        # Committed changes between old_sha and HEAD. P1-13: --name-status with -M so renames surface as
+        # "R<score>\told\tnew" - both sides are collected; --name-only would drop the source path.
         diff_proc = subprocess.run(
-            ['git', 'diff', '--name-only', old_sha, 'HEAD'],
+            ['git', 'diff', '--name-status', '-M', old_sha, 'HEAD'],
             cwd=str(repo_root),
             capture_output=True,
             text=True,
@@ -133,9 +149,13 @@ def _git_changed_files(old_sha: str, repo_root: Path) -> Optional[List[str]]:
         if diff_proc.returncode != 0:
             return None
 
-        files = set(filter(None, diff_proc.stdout.splitlines()))
+        files = set()
+        for line in diff_proc.stdout.splitlines():
+            parts = [p.strip().strip('"') for p in line.split('\t')[1:]]
+            files.update(p for p in parts if p)
 
-        # Add dirty / uncommitted modifications
+        # Add dirty / uncommitted modifications. P1-13: rename entries ("R  old -> new") contribute both
+        # paths; "??" untracked lines are ignored (they are not deployments of tracked content).
         status_proc = subprocess.run(
             ['git', 'status', '--porcelain'],
             cwd=str(repo_root),
@@ -146,8 +166,13 @@ def _git_changed_files(old_sha: str, repo_root: Path) -> Optional[List[str]]:
         )
         if status_proc.returncode == 0:
             for line in status_proc.stdout.splitlines():
-                if len(line) > 3:
-                    files.add(line[3:].strip())
+                if len(line) <= 3 or line.startswith('??'):
+                    continue
+                entry = line[3:].strip()
+                if ' -> ' in entry:
+                    files.update(p.strip().strip('"') for p in entry.split(' -> ') if p.strip())
+                else:
+                    files.add(entry.strip('"'))
 
         return sorted(list(files))
     except Exception:
@@ -188,12 +213,15 @@ def diff_components(repo_root: Path = REPO_ROOT) -> Dict:
         diff_keys = [k for k in all_keys if current_hashes.get(k) != old_hashes.get(k)]
         changed_files = sorted(diff_keys)
 
-    # Map files to steps
+    # Map files to steps. P1-13: test-only changes never require a dashboard restart on their own.
     steps_set: Set[str] = set()
     for f in changed_files:
         norm_f = f.replace('\\', '/')
+        is_test_only = norm_f.startswith(TESTS_EXCLUSION_PREFIXES)
         for pattern, step in COMPONENT_RULES:
             if fnmatch.fnmatch(norm_f, pattern):
+                if is_test_only and step == 'restart_dashboard':
+                    continue
                 steps_set.add(step)
 
     # Order steps logically: full overrides all; otherwise pip -> config_sync -> desktop_entry -> engines -> restart_dashboard

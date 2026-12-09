@@ -17,7 +17,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 REPO_ROOT = Path(__file__).resolve().parent
 if str(REPO_ROOT) not in sys.path:
@@ -44,6 +44,8 @@ from src.common.paths import (
     write_secret,
 )
 from src.common.process import (
+    _env_prefix,
+    _quote_bin,
     clear_role_pid,
     is_pid_alive,
     register_role_pid,
@@ -439,22 +441,32 @@ def cmd_download(args):
     if not repo or not filename:
         print(f"Unknown preset '{args.model}'. Choose from: 4b, 7b, 14b, or pass --repo and --filename.")
         return 1
-    if not _is_valid_hf_repo(repo) or '/' in filename or '\\' in filename or '..' in filename:
+    # P1-22: HF repos commonly nest large GGUFs in subfolders; allow clean relative POSIX paths but reject
+    # absolute paths, drive letters, backslashes, NUL bytes and any '..' component, then double-check containment.
+    rel = (filename or '').strip()
+    if not _is_valid_hf_repo(repo) or '\\' in rel or '\x00' in rel \
+            or rel.startswith('/') or re.match(r'^[A-Za-z]:', rel) \
+            or any(part == '..' for part in PurePosixPath(rel).parts):
         print("Error: Invalid Hugging Face repo ID or filename.")
         return 1
 
-    dest = MODEL_DIR / repo.replace('/', '__') / filename
+    repo_dir = MODEL_DIR / repo.replace('/', '__')
+    dest = repo_dir / rel
+    if not dest.resolve().is_relative_to(repo_dir.resolve()):
+        print("Error: Filename escapes the destination directory.")
+        return 1
     if dest.is_file() and dest.stat().st_size > 100_000_000:
         print(f"Model already exists at: {dest}")
         return 0
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
+    url = f"https://huggingface.co/{repo}/resolve/main/{urllib.parse.quote(rel, safe='/')}"
     print(f"Downloading {repo} -> {dest} ...")
 
     try:
         from huggingface_hub import hf_hub_download
-        hf_hub_download(repo_id=repo, filename=filename, local_dir=str(dest.parent))
+        # P1-22: repo_dir (not dest.parent) keeps subfolder filenames mapped 1:1 under the model directory.
+        hf_hub_download(repo_id=repo, filename=rel, local_dir=str(repo_dir))
     except Exception:
         part_path = dest.with_name(dest.name + '.part')
         req = urllib.request.Request(url, headers={'User-Agent': 'llmCode/1.0'})
@@ -545,7 +557,7 @@ def _serve_mlx(args):
         return 1
 
     host = getattr(args, 'host', '127.0.0.1')
-    if host not in ('127.0.0.1', 'localhost'):
+    if host not in ('127.0.0.1', 'localhost', '::1'):
         print("Notice: mlx_lm.server has no built-in API key auth; forcing bind host to 127.0.0.1. Use llm-dash LAN proxy for authenticated LAN access.")
 
     mlx_dirs = [
@@ -605,7 +617,7 @@ def cmd_serve(args):
         return 1
 
     host = getattr(args, 'host', '127.0.0.1')
-    if host not in ('127.0.0.1', 'localhost'):
+    if host not in ('127.0.0.1', 'localhost', '::1'):
         print(f"Notice: Binding server to '{host}' (LAN accessible).")
 
     ggufs = [
@@ -689,7 +701,7 @@ def cmd_serve(args):
 
     lazy_mode = getattr(args, 'lazy_mode', 'auto') or 'auto'
     # Lazy CPU tensor offload only matters while PLE is active or explicitly requested on.
-    lazy_wanted = ple_active or lazy_mode == 'on'
+    lazy_wanted = (ple_active and lazy_mode != 'off') or lazy_mode == 'on'
     if lazy_wanted and '--lazy-mode' in supported and not _has_cli_flag(raw_extra, '--lazy-mode') and not _has_cli_flag(raw_extra, '-lzm'):
         cmd += ['--lazy-mode', lazy_mode]
     if lazy_wanted and not any('per_layer_token_embd' in a for a in raw_extra) and ('-ot' in supported or '--override-tensor' in supported):
@@ -783,7 +795,7 @@ def cmd_dash(args):
     # P0-8: non-loopback binds require a dashboard session token (X-LLMCode-Token). Generate once and
     # persist to config/dash_token so CLI tools (stop/sequence) can authenticate; print on stdout ONLY.
     dash_token = ''
-    if host not in ('127.0.0.1', 'localhost'):
+    if host not in ('127.0.0.1', 'localhost', '::1'):
         env_tok = os.environ.get('LLMCODE_DASH_TOKEN') or ''
         if env_tok:
             dash_token = env_tok.strip()
@@ -798,9 +810,9 @@ def cmd_dash(args):
             write_secret(DASH_TOKEN_FILE, dash_token)
         except Exception as exc:
             print(f"Warning: could not persist dashboard token to {DASH_TOKEN_FILE}: {exc}")
-        print(f"Dashboard token (send as X-LLMCode-Token header or ?token= in browser): {dash_token}")
+        print(f"Dashboard token (enter in browser prompt or send as X-LLMCode-Token header): {dash_token}")
 
-    if host not in ('127.0.0.1', 'localhost'):
+    if host not in ('127.0.0.1', 'localhost', '::1'):
         print(f"Notice: Binding dashboard to '{host}' - API access requires the session token above. Restrict with a firewall if possible.")
     url = f"http://{'127.0.0.1' if host == '0.0.0.0' else host}:{port}"
 
@@ -818,6 +830,9 @@ def cmd_dash(args):
                 if not no_browser:
                     _open_browser(url)
                 return 0
+            if not is_pid_alive(old_pid):
+                # P1-12: drop the stale PID left by a crashed/killed daemon so it never masks a fresh launch.
+                PID_FILE.unlink(missing_ok=True)
         except Exception:
             pass
     if _is_dash_healthy(port):
@@ -862,12 +877,36 @@ def cmd_dash(args):
         register_role_pid('dash_launcher', proc.pid, exe=str(cmd[0]), port=port, host=host)
         print(f"Started llm-dash daemon (PID {proc.pid}) on {url}")
 
-        # Wait up to 10s for health check
+        # P1-12: bounded readiness wait that also breaks when the daemon process DIES (instead of polling a
+        # dead port for 10s), cleans up the stale PID/registry entry, prints the daemon log tail, and returns
+        # non-zero without opening a browser pointed at nothing.
+        healthy = False
         for _ in range(20):
+            if proc.poll() is not None:
+                break
             if _is_dash_healthy(port):
+                healthy = True
                 print(f"llm-dash ready at {url}")
                 break
             time.sleep(0.5)
+
+        if not healthy:
+            try:
+                PID_FILE.unlink(missing_ok=True)
+            except Exception:
+                pass
+            clear_role_pid('dash_launcher')
+            exit_code = proc.poll()
+            print(f"Error: llm-dash daemon failed to become ready on {url}" + (f" (exit code {exit_code})" if exit_code is not None else ""))
+            try:
+                tail = DAEMON_LOG_FILE.read_text(encoding='utf-8', errors='replace').splitlines()[-25:]
+                if tail:
+                    print("--- daemon log tail ---")
+                    for line in tail:
+                        print(line)
+            except Exception:
+                pass
+            return 1
 
         if not no_browser:
             _open_browser(url)
@@ -932,12 +971,12 @@ def cmd_harness(args):
 
     if harness_id == 'opencode':
         write_opencode_config(target_dir, alias, port, context_limit=context)
-        cmd = (f'"{agent_bin}"' if ' ' in str(agent_bin) and not str(agent_bin).startswith('npx ') else f'{agent_bin}') + ' --auto'
+        # P1-16: quote only the executable token (paths with spaces stay intact; `npx pkg ...` args pass through).
+        cmd = _quote_bin(agent_bin) + ' --auto'
         if session_id:
             cmd += f' --session {session_id}'
         elif restore:
             cmd += ' --continue'
-        os.environ['OPENCODE_DISABLE_CLAUDE_CODE_SKILLS'] = '1'
 
     elif harness_id == 'claude':
         base_url, _ = resolve_base_url('anthropic', port, alias, api_key)
@@ -969,7 +1008,9 @@ def cmd_harness(args):
     label = HARNESSES.get(harness_id, None)
     label_str = label.label if label else harness_id
     print(f"Launching {label_str} in {target_dir} (model: {alias})...")
-    spawn_in_terminal(cmd, cwd=target_dir, title=f"llmCode {label_str}")
+    # P1-16: scope the skills-suppression env var to the opencode terminal session via command prefix.
+    extra_env = {'OPENCODE_DISABLE_CLAUDE_CODE_SKILLS': '1'} if harness_id == 'opencode' else {}
+    spawn_in_terminal(_env_prefix(extra_env) + cmd, cwd=target_dir, title=f"llmCode {label_str}")
     return 0
 
 
@@ -1033,6 +1074,8 @@ def main():
     # setup
     p_setup = subparsers.add_parser("setup", help="Set up environment, backend engines, and CLI agents")
     p_setup.add_argument("-y", "--non-interactive", action="store_true", help="Run setup with default choices without prompting")
+    # P1-1: `--yes` alias so scripts/CI can pass the conventional flag name; both dest into non_interactive.
+    p_setup.add_argument("--yes", dest="non_interactive", action="store_true", help="Alias for --non-interactive (accept default choices without prompting)")
     p_setup.add_argument("--uninstall", action="store_true", help="Uninstall llmCode components, binaries, venv, and configs (prompts before removing models/)")
     p_setup.add_argument("--full", action="store_true", help="Full setup, or with --uninstall also remove downloaded models/")
     p_setup.add_argument("--remove-models", action="store_true", help="With --uninstall, also remove downloaded models/")

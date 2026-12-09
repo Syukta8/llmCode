@@ -189,7 +189,8 @@ def _stop_locked() -> None:
             p.wait(timeout=3)
         except Exception:
             pass
-    clear_role_pid('proxy')
+    if p is not None:
+        clear_role_pid('proxy')
     _proxy.update(proc=None, signature=None, port=None, bind_host='127.0.0.1')
 
 
