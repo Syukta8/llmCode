@@ -370,9 +370,9 @@ def _discover_opencode() -> Optional[str]:
         try:
             cmd_target = str(Path(found).resolve())
             if os.name == 'nt' and cmd_target.lower().endswith(('.cmd', '.bat')):
-                res = subprocess.run(['cmd.exe', '/c', cmd_target, '--version'], capture_output=True, text=True, timeout=3)
+                res = subprocess.run(['cmd.exe', '/c', cmd_target, '--version'], capture_output=True, text=True, timeout=3, **no_window_kwargs())
             else:
-                res = subprocess.run([cmd_target, '--version'], capture_output=True, text=True, timeout=3)
+                res = subprocess.run([cmd_target, '--version'], capture_output=True, text=True, timeout=3, **no_window_kwargs())
             if res.returncode == 0:
                 ver_out = (res.stdout or '') + (res.stderr or '')
                 ver = parse_version_tuple(ver_out)

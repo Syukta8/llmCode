@@ -130,10 +130,11 @@ def find_windows_msvc(prefer_cuda_compat: bool = True) -> Optional[str]:
             for ver_range in ('[17.0,18.0)', '[16.0,17.0)'):
                 try:
                     res = subprocess.run(
-                        [str(vswhere), '-version', ver_range, '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'],
+                        [str(vswhere), '-latest', '-version', ver_range, '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'],
                         capture_output=True, text=True, timeout=5
                     )
-                    install_dir = res.stdout.strip()
+                    lines = [ln.strip() for ln in (res.stdout or '').splitlines() if ln.strip()]
+                    install_dir = lines[0] if lines else ''
                     if install_dir:
                         vcvars = Path(install_dir) / 'VC' / 'Auxiliary' / 'Build' / 'vcvars64.bat'
                         if vcvars.is_file():
@@ -145,7 +146,8 @@ def find_windows_msvc(prefer_cuda_compat: bool = True) -> Optional[str]:
                 [str(vswhere), '-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'],
                 capture_output=True, text=True, timeout=5
             )
-            install_dir = res.stdout.strip()
+            lines = [ln.strip() for ln in (res.stdout or '').splitlines() if ln.strip()]
+            install_dir = lines[0] if lines else ''
             if install_dir:
                 vcvars = Path(install_dir) / 'VC' / 'Auxiliary' / 'Build' / 'vcvars64.bat'
                 if vcvars.is_file():
@@ -1492,12 +1494,14 @@ def download_prebuilt_ollama() -> bool:
             _safe_extract_tar(archive, dist_dir)
             archive.unlink(missing_ok=True)
             bin_path = dist_dir / 'bin' / 'ollama'
-            if bin_path.is_file():
-                bin_path.chmod(0o755)
-                for link_path in (BIN_DIR / 'ollama', plat_dir / 'ollama'):
-                    if link_path.exists() or link_path.is_symlink():
-                        link_path.unlink(missing_ok=True)
-                    link_path.symlink_to(bin_path)
+            if not bin_path.is_file():
+                print(f"Linux Ollama archive did not contain expected binary: {bin_path}")
+                return False
+            bin_path.chmod(0o755)
+            for link_path in (BIN_DIR / 'ollama', plat_dir / 'ollama'):
+                if link_path.exists() or link_path.is_symlink():
+                    link_path.unlink(missing_ok=True)
+                link_path.symlink_to(bin_path)
             return True
         except Exception as e:
             print(f"Failed to download Linux Ollama: {e}")
@@ -1907,6 +1911,16 @@ def _ensure_npm_available(non_interactive: bool = False) -> Optional[str]:
             subprocess.run(cmd, check=False)
         except Exception as e:
             print(f"Failed to run package manager for Node.js: {e}")
+        found_npm = shutil.which('npm')
+        if not found_npm and os.name == 'nt':
+            # P2-4: winget updates registry PATH, not this process's PATH; probe default install location.
+            for cand in (
+                Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'nodejs' / 'npm.cmd',
+                Path(os.environ.get('LOCALAPPDATA', '')) / 'Programs' / 'nodejs' / 'npm.cmd',
+            ):
+                if cand.is_file():
+                    return str(cand)
+        return found_npm
     return shutil.which('npm')
 
 
@@ -1915,8 +1929,8 @@ def _ensure_litellm_proxy(venv_python: str) -> bool:
     res = subprocess.run([venv_python, '-c', 'import litellm.proxy.proxy_server'], capture_output=True)
     if res.returncode == 0:
         return True
-    print("Installing LiteLLM proxy (litellm[proxy]) into llm-dash .venv...")
-    return subprocess.run([venv_python, '-m', 'pip', 'install', '-q', '--no-warn-script-location', 'litellm[proxy]'], check=False).returncode == 0
+    print("Installing LiteLLM proxy (litellm[proxy]>=1.40.0,<2.0) into llm-dash .venv...")
+    return subprocess.run([venv_python, '-m', 'pip', 'install', '-q', '--no-warn-script-location', 'litellm[proxy]>=1.40.0,<2.0'], check=False).returncode == 0
 
 
 def _venv_uvx_path() -> Path:
@@ -2275,7 +2289,8 @@ def install_mlx_lm(upgrade: bool = False) -> bool:
         if not venv_py.is_file():
             venv_dir.parent.mkdir(parents=True, exist_ok=True)
             print(f"Creating isolated MLX virtualenv at {venv_dir} ...")
-            subprocess.run([sys.executable, '-m', 'venv', str(venv_dir)], check=True)
+            base_py = getattr(sys, '_base_executable', None) or sys.executable
+            subprocess.run([base_py, '-m', 'venv', str(venv_dir)], check=True)
 
         pip_cmd = [str(venv_py), '-m', 'pip', 'install']
         if upgrade:
@@ -2425,11 +2440,11 @@ def uninstall_all(
             print(f"Removing {d} ...")
             locked_paths.extend(_remove_tree_readonly(d))
 
-    # 2. Remove standalone binaries inside bin/ while keeping .desktop and .svg assets
+    # 2. Remove standalone binaries and generated llmCode.desktop inside bin/, keeping template/icon assets
     bin_dir = root / 'bin'
     if bin_dir.is_dir():
         for item in bin_dir.iterdir():
-            if item.name not in ('llmCode.desktop', 'llmCode.desktop.in', 'llmCode.svg'):
+            if item.name not in ('llmCode.desktop.in', 'llmCode.svg'):
                 if item.is_dir() and not item.is_symlink():
                     locked_paths.extend(_remove_tree_readonly(item))
                 else:

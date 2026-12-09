@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -31,6 +31,14 @@ jobs:
               sys.exit(1)
           "
       - name: Byte-compile Python modules
-        run: python -m py_compile llmcode.py src/common/paths.py src/common/process.py src/common/endpoint.py src/common/rag.py src/common/harness.py src/common/harness_config.py src/common/litellm_hooks.py src/build/deploy_state.py src/build/setup_binaries.py src/LLMServer/app.py
+        run: |
+          python -c "
+          import pathlib, py_compile, subprocess, sys
+          files = subprocess.check_output(['git', 'ls-files', '*.py'], text=True).splitlines()
+          targets = [f for f in files if not f.startswith('src/llama.cpp/')]
+          for f in targets:
+              py_compile.compile(f, doraise=True)
+          print(f'Byte-compiled {len(targets)} Python modules cleanly.')
+          "
       - name: Run unit test suite
         run: python -m unittest discover -s src/LLMServer/tests -p "test_*.py" -v

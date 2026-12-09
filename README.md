@@ -27,7 +27,7 @@ launch.bat
 :: 3. Stop llm-dash and active inference backends
 stop.bat
 
-:: 4. Full uninstall (removes .venv, compiled engines, binaries, models, configs, logs)
+:: 4. Uninstall (preserves models/ by default; pass --full to also delete models/)
 setup.bat --uninstall
 ```
 
@@ -46,7 +46,7 @@ setup.bat --uninstall
 # 3. Stop llm-dash and active inference backends
 ./stop.sh
 
-# 4. Full uninstall (removes .venv, compiled engines, binaries, models, configs, logs)
+# 4. Uninstall (preserves models/ by default; pass --full to also delete models/)
 ./setup.sh --uninstall
 ```
 
@@ -65,7 +65,7 @@ setup.bat --uninstall
 # 3. Stop llm-dash and active inference backends
 ./stop.sh
 
-# 4. Full uninstall (removes .venv, compiled engines, binaries, models, configs, logs)
+# 4. Uninstall (preserves models/ by default; pass --full to also delete models/)
 ./setup.sh --uninstall
 ```
 

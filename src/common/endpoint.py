@@ -46,10 +46,11 @@ def probe_native(engine_url: str, style: str, alias: str, api_key: str, timeout:
         path, body = '/v1/responses', {'model': alias, 'max_output_tokens': 16, 'input': 'ping'}
     else:
         return True
+    key_str = api_key or ''
     req = urllib.request.Request(
         engine_url.rstrip('/') + path,
         data=json.dumps(body).encode(),
-        headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {api_key}', 'x-api-key': api_key,
+        headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {key_str}', 'x-api-key': key_str,
                  'anthropic-version': '2023-06-01'},
         method='POST',
     )
@@ -111,7 +112,19 @@ def ensure_litellm_proxy(
         exe = _litellm_bin()
         if not exe.is_file():
             raise RuntimeError('LiteLLM proxy not installed in .venv; rerun setup (litellm[proxy]).')
-        PROXY_CONFIG_FILE.write_text(_proxy_yaml(engine_url, alias, upstream_model=target_model), encoding='utf-8')
+        import tempfile
+        PROXY_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_cfg = tempfile.mkstemp(prefix='.litellm_proxy.', suffix='.tmp', dir=str(PROXY_CONFIG_FILE.parent))
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as tf:
+                tf.write(_proxy_yaml(engine_url, alias, upstream_model=target_model))
+            os.replace(tmp_cfg, PROXY_CONFIG_FILE)
+        except Exception:
+            try:
+                Path(tmp_cfg).unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
         PROXY_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         existing_pypath = os.environ.get('PYTHONPATH', '')
         pypath = f'{REPO_ROOT}{os.pathsep}{existing_pypath}' if existing_pypath else str(REPO_ROOT)

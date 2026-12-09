@@ -200,6 +200,8 @@ def cmd_check_update(args):
     steps = res['steps']
     changed = res['changed_files']
 
+    non_interactive = getattr(args, 'yes', False) or getattr(args, 'non_interactive', False)
+
     # Verify only selected coding agent harnesses are present in .venv on incremental runs
     from src.common.paths import get_selected_agents
     venv_dir = REPO_ROOT / 'src' / 'LLMServer' / '.venv'
@@ -208,15 +210,14 @@ def cmd_check_update(args):
     if 'opencode' in selected and not agents.get('opencode_installed'):
         from src.build.setup_binaries import _install_opencode_into_venv, setup_opencode_orchestrator
         print("OpenCode v2 (>= 2.0.0) not detected or legacy v1 present; upgrading to OpenCode v2 in .venv...")
-        _install_opencode_into_venv(venv_dir)
+        _install_opencode_into_venv(venv_dir, non_interactive=non_interactive)
         setup_opencode_orchestrator()
     for h_name in ('claude', 'codex'):
         if h_name in selected and not agents.get(f'{h_name}_installed'):
             from src.build.setup_binaries import _install_npm_harness
-            _install_npm_harness(venv_dir, h_name)
+            _install_npm_harness(venv_dir, h_name, non_interactive=non_interactive)
     sync_config(apply_hardware_defaults=False)
 
-    non_interactive = getattr(args, 'yes', False) or getattr(args, 'non_interactive', False)
     py_exe = get_python_exe()
     server_dir = REPO_ROOT / 'src' / 'LLMServer'
 
@@ -597,6 +598,13 @@ def _serve_mlx(args):
     if getattr(args, 'trust_remote_code', False):
         cmd.append('--trust-remote-code')
     raw_extra = _parse_safe_custom_flags(args.custom_flags or '')
+    if host not in ('127.0.0.1', 'localhost', '::1') and not _has_cli_flag(raw_extra, '--api-key') and not _has_cli_flag(raw_extra, '--api-key-file'):
+        import secrets as _secrets
+        from src.common.paths import API_KEY_FILE as _API_KEY_FILE
+        serve_key = 'sk-local-' + _secrets.token_urlsafe(24)
+        write_secret(_API_KEY_FILE, serve_key)
+        cmd += ['--api-key-file', str(_API_KEY_FILE)]
+        print(f"Non-loopback bind ({host}): generated session API key in {_API_KEY_FILE}")
     cmd.extend(raw_extra)
 
     try:
@@ -675,6 +683,13 @@ def cmd_serve(args):
         cmd += ['-ctk', args.kv_cache, '-ctv', args.kv_cache]
 
     raw_extra = _parse_safe_custom_flags(args.custom_flags or '')
+    if host not in ('127.0.0.1', 'localhost', '::1') and not _has_cli_flag(raw_extra, '--api-key') and not _has_cli_flag(raw_extra, '--api-key-file'):
+        import secrets as _secrets
+        from src.common.paths import API_KEY_FILE as _API_KEY_FILE
+        serve_key = 'sk-local-' + _secrets.token_urlsafe(24)
+        write_secret(_API_KEY_FILE, serve_key)
+        cmd += ['--api-key-file', str(_API_KEY_FILE)]
+        print(f"Non-loopback bind ({host}): generated session API key in {_API_KEY_FILE}")
     reasoning_mode = getattr(args, 'reasoning', 'on') or 'on'
     if not _has_cli_flag(raw_extra, '--reasoning'):
         cmd += ['--reasoning', reasoning_mode]

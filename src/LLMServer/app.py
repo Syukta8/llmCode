@@ -745,6 +745,12 @@ def safe_model_path(path, backend: str = 'llama.cpp'):
     p = Path(raw).expanduser().resolve()
     if not p.is_relative_to(MODEL_DIR) or not p.is_file() or p.suffix.lower() != '.gguf':
         raise HTTPException(400, 'Choose an existing GGUF from the configured model directory')
+    low_name = p.name.lower()
+    if 'mmproj' in low_name or low_name.startswith('dspark-') or is_ple_sidecar_name(p.name) or is_mtp_sidecar_name(p.name):
+        raise HTTPException(400, f'Selected file is a sidecar, not a runnable model: {p.name}')
+    split_info = split_gguf_info(p.name)
+    if split_info and int(split_info[1]) > 1:
+        raise HTTPException(400, f'Select shard 1 of split GGUF instead of secondary shard: {p.name}')
     return p
 
 
@@ -1890,6 +1896,11 @@ def start(params: Deploy):
     with lock:
         if alive():
             raise HTTPException(409, 'A server started by this dashboard is already running. Stop it first.')
+        import socket as _sock
+        with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as _s:
+            _s.settimeout(0.3)
+            if _s.connect_ex(('127.0.0.1', PORT)) == 0:
+                raise HTTPException(409, f'Port {PORT} is already in use by another process. Stop it or change server_port.')
         args = launch_backend_process(params.backend, path, params)
         _persist_deploy_settings(params, model_path_override=str(path))
         cfg_now = load_config()
@@ -2475,6 +2486,7 @@ def run_parallel_sequence(req: SequenceRunRequest) -> Dict[str, Any]:
     slot_budget = int(active_info.get('parallel') or st.get('last_parallel', 1) or 1)
     concurrency = max(1, min(32, int(req.max_concurrency) if req.max_concurrency > 0 else slot_budget))
     alias = active_info.get('alias') or st.get('last_alias', 'llamacpp') or 'llamacpp'
+    request_model = (active_info.get('upstream_model') or alias) if active_info.get('backend') == 'mlx' else alias
     default_temp = float(active_info.get('temp', st.get('last_temp', 0.2)))
     api_key = get_current_api_key()
 
@@ -2502,7 +2514,7 @@ def run_parallel_sequence(req: SequenceRunRequest) -> Dict[str, Any]:
             messages.append({'role': 'system', 'content': item.system.strip()})
         messages.append({'role': 'user', 'content': item.prompt})
         payload = {
-            'model': alias,
+            'model': request_model,
             'messages': messages,
             'max_tokens': item.max_tokens,
             'temperature': item.temp if item.temp is not None else default_temp,
