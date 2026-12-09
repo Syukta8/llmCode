@@ -8,10 +8,14 @@ venv/
 
 # Engine Source & Prebuilt Distributions
 src/llama.cpp/
+src/unsloth/
+src/strata/
+src/basalt/
 src/koboldcpp/
 src/ollama/
 bin/ollama_dist/
 bin/ollama
+bin/*/unsloth-venv/
 bin/windows/
 bin/macos/
 bin/linux/

@@ -2,7 +2,7 @@
 Resolves which local base URL a harness should use.
 
 Why: llama.cpp's llama-server serves `/v1/messages` (Anthropic) and `/v1/responses` (OpenAI Responses)
-natively, but koboldcpp/ollama and older llama.cpp builds only speak chat completions. We probe the
+natively, but unsloth/mlx/strata/basalt and older llama.cpp builds may only speak chat completions. We probe the
 engine first and only pay for a LiteLLM translation proxy when the native route is missing.
 """
 import json

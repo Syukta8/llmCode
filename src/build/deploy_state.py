@@ -40,8 +40,9 @@ WATCHED_PATTERNS = [rule[0] for rule in COMPONENT_RULES]
 # never match a watched pattern, so hashing them only wastes time and pollutes the fallback diff.
 PRUNE_DIRS = {
     '.git', '.venv', 'venv', '__pycache__', 'models', 'logs',
-    'node_modules', 'llama.cpp', 'koboldcpp', 'ollama',
-    'windows', 'linux', 'macos', 'ollama_dist', 'mlx-venv',
+    'node_modules', 'llama.cpp', 'unsloth', 'strata', 'basalt',
+    'koboldcpp', 'ollama', 'windows', 'linux', 'macos',
+    'ollama_dist', 'mlx-venv', 'unsloth-venv',
 }
 
 # P1-13: test-only subtrees never require a dashboard restart on their own.

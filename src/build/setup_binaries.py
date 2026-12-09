@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 Interactive cross-platform installer, hardware & package scanner (`config/hardware.json`),
-prerequisite verifier, source compiler for backend engines (llama.cpp, koboldcpp, ollama),
+prerequisite verifier, source compiler for backend engines (llama.cpp, unsloth, strata, basalt, mlx),
 venv-scoped CLI coding agent installer (opencode, claude, codex),
 and full uninstaller (`--uninstall`) across Windows, Linux, and macOS.
 """
@@ -33,14 +33,22 @@ from src.common.paths import (
     LOG_DIR,
     MODEL_DIR,
     SRC_DIR,
+    get_basalt_binary,
+    get_basalt_dir,
     get_executable_name,
-    get_koboldcpp_binary,
     get_llama_server_binary,
     get_mlx_python,
     get_mlx_venv_dir,
-    get_ollama_binary,
     get_platform_name,
+    get_strata_binary,
+    get_strata_dir,
+    get_strata_server_script,
+    get_unsloth_python,
+    get_unsloth_venv_dir,
     is_apple_silicon,
+    is_basalt_ada_gpu,
+    is_basalt_supported,
+    is_unsloth_supported,
     load_hardware,
     parse_version_tuple,
     save_hardware,
@@ -725,15 +733,21 @@ def _manual_guide(plat: str, tool: str) -> str:
     return f"Install {tool} using your Linux distribution's package manager."
 
 
-def inspect_requirements(needs_llama_src: bool, needs_kobold_src: bool, needs_ollama_src: bool, accel: str) -> List[Dict]:
+def inspect_requirements(
+    needs_llama_src: bool,
+    needs_unsloth_src: bool = False,
+    needs_strata_src: bool = False,
+    needs_basalt_src: bool = False,
+    accel: str = 'cpu',
+) -> List[Dict]:
     """
-    Inspects system for required build tools based on selected engines to compile.
+    Inspects system for required build tools based on selected engines to compile/install.
     Returns a list of requirement dicts: {name, found, detail, install_cmd, manual_guide}.
     """
     plat = get_platform_name()
     reqs = []
 
-    if not (needs_llama_src or needs_kobold_src or needs_ollama_src):
+    if not (needs_llama_src or needs_unsloth_src or needs_strata_src or needs_basalt_src):
         return reqs
 
     git_bin = shutil.which('git')
@@ -745,16 +759,16 @@ def inspect_requirements(needs_llama_src: bool, needs_kobold_src: bool, needs_ol
         'manual_guide': _manual_guide(plat, 'git'),
     })
 
-    has_cc, cc_detail = check_c_compiler()
-    reqs.append({
-        'name': 'c++ compiler',
-        'found': has_cc,
-        'detail': cc_detail,
-        'install_cmd': _pkg_install_cmd(plat, 'compiler'),
-        'manual_guide': _manual_guide(plat, 'compiler'),
-    })
+    if needs_llama_src or needs_strata_src or needs_basalt_src:
+        has_cc, cc_detail = check_c_compiler()
+        reqs.append({
+            'name': 'c++ compiler',
+            'found': has_cc,
+            'detail': cc_detail,
+            'install_cmd': _pkg_install_cmd(plat, 'compiler'),
+            'manual_guide': _manual_guide(plat, 'compiler'),
+        })
 
-    if needs_llama_src or needs_ollama_src:
         cmake_bin = shutil.which('cmake')
         reqs.append({
             'name': 'cmake',
@@ -772,27 +786,7 @@ def inspect_requirements(needs_llama_src: bool, needs_kobold_src: bool, needs_ol
             'manual_guide': _manual_guide(plat, 'ninja'),
         })
 
-    if needs_kobold_src and plat != 'windows':
-        make_bin = shutil.which('make')
-        reqs.append({
-            'name': 'make',
-            'found': bool(make_bin),
-            'detail': make_bin or 'Not found in PATH',
-            'install_cmd': _pkg_install_cmd(plat, 'make'),
-            'manual_guide': _manual_guide(plat, 'make'),
-        })
-
-    if needs_ollama_src:
-        go_bin = shutil.which('go')
-        reqs.append({
-            'name': 'golang (go)',
-            'found': bool(go_bin),
-            'detail': go_bin or 'Not found in PATH',
-            'install_cmd': _pkg_install_cmd(plat, 'go'),
-            'manual_guide': _manual_guide(plat, 'go'),
-        })
-
-    if accel == 'cuda':
+    if accel == 'cuda' and (needs_llama_src or needs_strata_src or needs_basalt_src):
         nvcc_bin = _find_nvcc()
         reqs.append({
             'name': 'cuda-toolkit (nvcc)',
@@ -800,7 +794,7 @@ def inspect_requirements(needs_llama_src: bool, needs_kobold_src: bool, needs_ol
             'detail': str(nvcc_bin) if nvcc_bin else 'NVIDIA GPU found, but nvcc compiler missing (will fallback to CPU if not installed)',
             'install_cmd': _pkg_install_cmd(plat, 'cuda'),
             'manual_guide': _manual_guide(plat, 'cuda'),
-            'optional': True,
+            'optional': not needs_basalt_src,
         })
 
     return reqs
@@ -1306,39 +1300,161 @@ def download_prebuilt_llama_cpp(accel: str) -> bool:
 # ==============================================================================
 # Engine 2: KoboldCpp (Hardware-Tuned via config/hardware.json)
 # ==============================================================================
-def compile_koboldcpp(accel: str) -> bool:
-    """Clones and compiles KoboldCpp inside src/koboldcpp using flags from config/hardware.json."""
-    hw = load_hardware() or scan_and_save_hardware()
-    src_dir = SRC_DIR / 'koboldcpp'
-    if not (src_dir / 'koboldcpp.py').is_file():
-        print(f"Cloning KoboldCpp into {src_dir} ...")
-        subprocess.run(['git', 'clone', '--depth', '1', 'https://github.com/LostRuins/koboldcpp.git', str(src_dir)], check=True)
+# ==============================================================================
+# Engine 2: Unsloth (Editable source install in isolated bin/<plat>/unsloth-venv)
+# ==============================================================================
+def _torch_index_url_for_hw(hw: Dict[str, Any]) -> Optional[str]:
+    """Selects hardware-matched PyTorch wheel index URL from hardware.json."""
+    accel = str(hw.get('gpu', {}).get('acceleration', '')).lower()
+    if accel == 'cuda':
+        ver = _detect_local_cuda_version()
+        if ver and ver >= (12, 6):
+            return 'https://download.pytorch.org/whl/cu126'
+        if ver and ver >= (12, 4):
+            return 'https://download.pytorch.org/whl/cu124'
+        return 'https://download.pytorch.org/whl/cu121'
+    if accel == 'rocm' and get_platform_name() == 'linux':
+        return 'https://download.pytorch.org/whl/rocm6.2'
+    if accel == 'xpu':
+        return 'https://download.pytorch.org/whl/xpu'
+    return None
 
+
+def install_unsloth_source(hw: Dict[str, Any], upgrade: bool = False) -> bool:
+    """Clones/updates unslothai/unsloth into src/unsloth and installs into isolated bin/<plat>/unsloth-venv."""
+    if not is_unsloth_supported(hw):
+        print("Skipping unsloth: requires NVIDIA CUDA, AMD ROCm, or Intel XPU GPU (macOS uses mlx-lm).")
+        return False
+
+    src_dir = SRC_DIR / 'unsloth'
+    venv_dir = get_unsloth_venv_dir()
+    venv_py = venv_dir / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python3')
+
+    try:
+        if not (src_dir / '.git').is_dir():
+            print(f"Cloning Unsloth into {src_dir} ...")
+            subprocess.run(['git', 'clone', '--depth', '1', 'https://github.com/unslothai/unsloth.git', str(src_dir)], check=True)
+        elif upgrade:
+            print(f"Updating Unsloth in {src_dir} ...")
+            subprocess.run(['git', '-C', str(src_dir), 'pull', '--ff-only'], check=True)
+
+        if not venv_py.is_file():
+            venv_dir.parent.mkdir(parents=True, exist_ok=True)
+            print(f"Creating isolated Unsloth virtualenv at {venv_dir} ...")
+            base_py = getattr(sys, '_base_executable', None) or sys.executable
+            subprocess.run([base_py, '-m', 'venv', str(venv_dir)], check=True)
+
+        subprocess.run([str(venv_py), '-m', 'pip', 'install', '--upgrade', 'pip'], check=True)
+
+        torch_idx = _torch_index_url_for_hw(hw)
+        torch_cmd = [str(venv_py), '-m', 'pip', 'install']
+        if upgrade:
+            torch_cmd.append('--upgrade')
+        torch_cmd.append('torch')
+        if torch_idx:
+            torch_cmd.extend(['--index-url', torch_idx])
+        print(f"Installing hardware-matched PyTorch into {venv_dir} ...")
+        subprocess.run(torch_cmd, check=True)
+
+        subprocess.run(
+            [str(venv_py), '-m', 'pip', 'install', 'fastapi>=0.115.0', 'uvicorn[standard]>=0.30.0'],
+            check=True,
+        )
+
+        print(f"Installing editable unsloth from {src_dir} ...")
+        res = subprocess.run(
+            [str(venv_py), '-m', 'pip', 'install', '--no-build-isolation', '-e', str(src_dir)],
+            check=False,
+        )
+        if res.returncode != 0:
+            subprocess.run([str(venv_py), '-m', 'pip', 'install', '-e', str(src_dir)], check=True)
+
+        subprocess.run([str(venv_py), '-c', 'import unsloth, fastapi'], check=True, capture_output=True)
+        print(f"Unsloth ready at {venv_py}")
+        return True
+    except Exception as e:
+        print(f"Error installing Unsloth from source: {e}")
+        return False
+
+
+# ==============================================================================
+# Engine 3: Strata (Source build in src/strata via native setup script)
+# ==============================================================================
+def build_strata_source(hw: Dict[str, Any], upgrade: bool = False) -> bool:
+    """Clones/updates Niko1221/Strata into src/strata and builds via native build script."""
+    src_dir = get_strata_dir()
+    plat = get_platform_name()
+    accel = str(hw.get('gpu', {}).get('acceleration', '')).lower()
+    try:
+        if not (src_dir / '.git').is_dir():
+            print(f"Cloning Strata into {src_dir} ...")
+            subprocess.run(['git', 'clone', '--depth', '1', 'https://github.com/Niko1221/Strata.git', str(src_dir)], check=True)
+        elif upgrade:
+            print(f"Updating Strata in {src_dir} ...")
+            subprocess.run(['git', '-C', str(src_dir), 'pull', '--ff-only'], check=True)
+
+        if plat == 'windows':
+            cmd = ['cmd.exe', '/c', 'START-HERE.bat', '--build', '--no-start']
+        else:
+            cmd = ['bash', './setup.sh', '--build', '--no-start']
+            if accel == 'rocm':
+                cmd.extend(['--backend', 'hip'])
+
+        print(f"Building Strata from source in {src_dir} ...")
+        subprocess.run(cmd, cwd=str(src_dir), check=True)
+
+        srv_script = get_strata_server_script()
+        strata_bin = get_strata_binary()
+        if not srv_script.is_file() or not strata_bin.is_file():
+            print(f"Strata build incomplete: server={srv_script.is_file()} binary={strata_bin.is_file()}")
+            return False
+        print(f"Strata built successfully at {strata_bin}")
+        return True
+    except Exception as e:
+        print(f"Error building Strata from source: {e}")
+        return False
+
+
+# ==============================================================================
+# Engine 4: Basalt (Source build in src/basalt for NVIDIA CUDA / Ada / Blackwell)
+# ==============================================================================
+def build_basalt_source(hw: Dict[str, Any], upgrade: bool = False) -> bool:
+    """Clones/updates Basalt (Basalt-Ada on sm_89 or jesdga95/basalt otherwise) and builds via CMake."""
+    if not is_basalt_supported(hw):
+        print("Skipping basalt: requires NVIDIA CUDA GPU (Windows/Linux).")
+        return False
+
+    src_dir = get_basalt_dir()
+    repo_url = 'https://github.com/KurrynDev13/Basalt-Ada.git' if is_basalt_ada_gpu(hw) else 'https://github.com/jesdga95/basalt.git'
     env = dict(os.environ)
     nvcc_bin = _find_nvcc()
     if nvcc_bin:
         nvcc_dir = str(Path(nvcc_bin).parent)
         env['PATH'] = nvcc_dir + os.pathsep + env.get('PATH', '')
 
-    plat = get_platform_name()
-    if plat == 'windows':
-        build_dir = src_dir / 'build'
-        if (build_dir / 'CMakeCache.txt').is_file():
-            shutil.rmtree(build_dir, ignore_errors=True)
+    try:
+        if not (src_dir / '.git').is_dir():
+            print(f"Cloning Basalt ({repo_url}) into {src_dir} ...")
+            subprocess.run(['git', 'clone', '--depth', '1', repo_url, str(src_dir)], check=True)
+        elif upgrade:
+            print(f"Updating Basalt in {src_dir} ...")
+            subprocess.run(['git', '-C', str(src_dir), 'pull', '--ff-only'], check=True)
 
-        cmake_args = ['cmake', '-S', str(src_dir), '-B', str(build_dir), '-DCMAKE_BUILD_TYPE=Release']
+        build_dir = src_dir / 'build'
+        cmake_args = [
+            'cmake', '-S', str(src_dir), '-B', str(build_dir),
+            '-DCMAKE_BUILD_TYPE=Release', '-DBASALT_MODELS=all',
+        ]
         if shutil.which('ninja'):
             cmake_args.extend(['-G', 'Ninja'])
-        if accel == 'cuda':
-            cmake_args.append('-DLLAMA_CUBLAS=ON')
-            if nvcc_bin:
-                cmake_args.append(f'-DCMAKE_CUDA_COMPILER={nvcc_bin}')
+        if nvcc_bin:
+            cmake_args.append(f'-DCMAKE_CUDA_COMPILER={nvcc_bin}')
 
         jobs = str(hw.get('build_config', {}).get('parallel_jobs', 4))
         build_cmd = ['cmake', '--build', str(build_dir), '--config', 'Release', '-j', jobs]
 
-        try:
-            msvc = find_windows_msvc()
+        if get_platform_name() == 'windows':
+            msvc = find_windows_msvc(prefer_cuda_compat=True)
             if msvc and msvc != 'PATH':
                 cfg_line = f'call "{msvc}" && ' + ' '.join(f'"{a}"' if ' ' in a else a for a in cmake_args)
                 bld_line = f'call "{msvc}" && ' + ' '.join(f'"{a}"' if ' ' in a else a for a in build_cmd)
@@ -1347,165 +1463,19 @@ def compile_koboldcpp(accel: str) -> bool:
             else:
                 subprocess.run(cmake_args, check=True, env=env)
                 subprocess.run(build_cmd, check=True, env=env)
-            print(f"KoboldCpp compiled successfully in {src_dir}")
-            return True
-        except Exception as e:
-            print(f"Windows KoboldCpp local build note ({e}); downloading official prebuilt binary fallback...")
-            return download_prebuilt_koboldcpp(accel)
-    else:
-        jobs = str(hw.get('build_config', {}).get('parallel_jobs', 4))
-        make_flags = hw.get('build_config', {}).get('koboldcpp_make_flags', ['LLAMA_PORTABLE=1'])
-        make_cmd = ['make', '-C', str(src_dir), f'-j{jobs}'] + make_flags
-        print(f"Compiling KoboldCpp with hardware flags: {' '.join(make_flags)} (-j {jobs})")
-        try:
-            subprocess.run(make_cmd, check=True, env=env)
-            print(f"KoboldCpp compiled successfully in {src_dir}")
-            return True
-        except Exception as e:
-            print(f"Error compiling KoboldCpp: {e}")
-            return False
-
-
-def download_prebuilt_koboldcpp(accel: str) -> bool:
-    """Downloads official standalone KoboldCpp binary from GitHub releases into bin/<platform>/ and bin/."""
-    plat = get_platform_name()
-    exe_name = get_executable_name('koboldcpp')
-    plat_dir = BIN_DIR / plat
-    plat_dir.mkdir(parents=True, exist_ok=True)
-    dest = plat_dir / exe_name
-    legacy_dest = BIN_DIR / exe_name
-
-    if plat == 'windows':
-        asset_name = 'koboldcpp.exe' if accel == 'cuda' else 'koboldcpp_nocuda.exe'
-    elif plat == 'macos':
-        asset_name = 'koboldcpp-mac-arm64' if platform.machine().lower() in ('arm64', 'aarch64') else 'koboldcpp-mac-x64'
-    else:
-        is_arm64 = platform.machine().lower() in ('arm64', 'aarch64')
-        if is_arm64:
-            asset_name = 'koboldcpp-linux-arm64'
         else:
-            asset_name = 'koboldcpp-linux-x64-cuda1210' if accel == 'cuda' else 'koboldcpp-linux-x64-nocuda'
+            subprocess.run(cmake_args, check=True, env=env)
+            subprocess.run(build_cmd, check=True, env=env)
 
-    url = f"https://github.com/LostRuins/koboldcpp/releases/latest/download/{asset_name}"
-    try:
-        if legacy_dest.is_file() or legacy_dest.is_symlink():
-            legacy_dest.unlink(missing_ok=True)
-        download_file(url, dest)
-        if os.name != 'nt':
-            dest.chmod(0o755)
-        _strip_macos_quarantine(dest)
-        (plat_dir / 'koboldcpp.flavor').write_text(accel + '\n', encoding='utf-8')
+        basalt_bin = get_basalt_binary()
+        if not basalt_bin.is_file():
+            print(f"Basalt build finished but binary not found at {basalt_bin}")
+            return False
+        print(f"Basalt built successfully at {basalt_bin}")
         return True
     except Exception as e:
-        print(f"Failed to download prebuilt KoboldCpp ({url}): {e}")
+        print(f"Error building Basalt from source: {e}")
         return False
-
-
-# ==============================================================================
-# Engine 3: Ollama (Hardware-Tuned via config/hardware.json)
-# ==============================================================================
-def compile_ollama(accel: str) -> bool:
-    """Clones and compiles Ollama from source inside src/ollama using config/hardware.json."""
-    hw = load_hardware() or scan_and_save_hardware()
-    src_dir = SRC_DIR / 'ollama'
-    if not (src_dir / 'go.mod').is_file():
-        print(f"Cloning Ollama into {src_dir} ...")
-        subprocess.run(['git', 'clone', '--depth', '1', 'https://github.com/ollama/ollama.git', str(src_dir)], check=True)
-
-    env = dict(os.environ)
-    nvcc_bin = _find_nvcc()
-    if nvcc_bin:
-        nvcc_dir = str(Path(nvcc_bin).parent)
-        env['PATH'] = nvcc_dir + os.pathsep + env.get('PATH', '')
-
-    exe_name = get_executable_name('ollama')
-    jobs = str(hw.get('build_config', {}).get('parallel_jobs', 4))
-    try:
-        if (src_dir / 'CMakeLists.txt').is_file() and shutil.which('cmake'):
-            cmake_cmd = ['cmake', '-S', str(src_dir), '-B', str(src_dir / 'build'), '-DCMAKE_BUILD_TYPE=Release']
-            if nvcc_bin:
-                cmake_cmd.append(f"-DCMAKE_CUDA_COMPILER={nvcc_bin}")
-            if hw['gpu'].get('cuda_arch'):
-                cmake_cmd.append(f"-DCMAKE_CUDA_ARCHITECTURES={hw['gpu']['cuda_arch']}")
-            subprocess.run(cmake_cmd, check=True, env=env)
-            subprocess.run(['cmake', '--build', str(src_dir / 'build'), '-j', jobs], check=True, env=env)
-        subprocess.run(['go', 'build', '-o', str(src_dir / exe_name), '.'], cwd=str(src_dir), check=True, env=env)
-        print(f"Ollama compiled successfully at {src_dir / exe_name}")
-        return True
-    except Exception as e:
-        print(f"Error compiling Ollama from source: {e}")
-        return False
-
-
-def download_prebuilt_ollama() -> bool:
-    """Downloads official prebuilt Ollama binary distribution into bin/<platform>/ and bin/ollama_dist."""
-    plat = get_platform_name()
-    dist_dir = BIN_DIR / 'ollama_dist'
-    dist_dir.mkdir(parents=True, exist_ok=True)
-    plat_dir = BIN_DIR / plat
-    plat_dir.mkdir(parents=True, exist_ok=True)
-
-    if plat == 'windows':
-        win_arch = 'arm64' if platform.machine().lower() in ('arm64', 'aarch64') else 'amd64'
-        url = f"https://github.com/ollama/ollama/releases/latest/download/ollama-windows-{win_arch}.zip"
-        archive = dist_dir / f"ollama-windows-{win_arch}.zip"
-        try:
-            download_file(url, archive)
-            _safe_extract_zip(archive, plat_dir)
-            archive.unlink(missing_ok=True)
-            return True
-        except Exception as e:
-            print(f"Failed to download Windows Ollama: {e}")
-            return False
-
-    elif plat == 'macos':
-        url = "https://github.com/ollama/ollama/releases/latest/download/ollama-darwin.tgz"
-        archive = dist_dir / "ollama-darwin.tgz"
-        try:
-            download_file(url, archive)
-            _safe_extract_tar(archive, dist_dir)
-            archive.unlink(missing_ok=True)
-            extracted_bin = dist_dir / 'ollama'
-            if not extracted_bin.is_file():
-                app_bin = dist_dir / 'Ollama.app' / 'Contents' / 'Resources' / 'ollama'
-                if app_bin.is_file():
-                    extracted_bin = app_bin
-            target_bin = plat_dir / 'ollama'
-            if extracted_bin.is_file():
-                shutil.copy2(extracted_bin, target_bin)
-                target_bin.chmod(0o755)
-                _strip_macos_quarantine(target_bin)
-                link_path = BIN_DIR / 'ollama'
-                if link_path.exists() or link_path.is_symlink():
-                    link_path.unlink(missing_ok=True)
-                link_path.symlink_to(target_bin)
-                return True
-            return False
-        except Exception as e:
-            print(f"Failed to download macOS Ollama: {e}")
-            return False
-
-    else:  # linux
-        arch = 'arm64' if platform.machine().lower() in ('arm64', 'aarch64') else 'amd64'
-        url = f"https://github.com/ollama/ollama/releases/latest/download/ollama-linux-{arch}.tgz"
-        archive = dist_dir / f"ollama-linux-{arch}.tgz"
-        try:
-            download_file(url, archive)
-            _safe_extract_tar(archive, dist_dir)
-            archive.unlink(missing_ok=True)
-            bin_path = dist_dir / 'bin' / 'ollama'
-            if not bin_path.is_file():
-                print(f"Linux Ollama archive did not contain expected binary: {bin_path}")
-                return False
-            bin_path.chmod(0o755)
-            for link_path in (BIN_DIR / 'ollama', plat_dir / 'ollama'):
-                if link_path.exists() or link_path.is_symlink():
-                    link_path.unlink(missing_ok=True)
-                link_path.symlink_to(bin_path)
-            return True
-        except Exception as e:
-            print(f"Failed to download Linux Ollama: {e}")
-            return False
 
 
 # ==============================================================================
@@ -2358,7 +2328,7 @@ def uninstall_all(
     Uninstalls llmCode artifacts:
     - Stops all running llm-dash and backend engine processes
     - Deletes src/LLMServer/.venv
-    - Deletes src/llama.cpp, src/koboldcpp, src/ollama
+    - Deletes src/llama.cpp, src/unsloth, src/strata, src/basalt (plus legacy koboldcpp/ollama)
     - Deletes downloaded binaries in bin/ (preserving bin/llmCode.desktop.in and bin/llmCode.svg)
     - Deletes config/ and logs/
     - Optionally deletes all downloaded models in models/ (when chosen interactively or remove_models=True)
@@ -2367,8 +2337,8 @@ def uninstall_all(
     print("\n=== llmCode Uninstaller (--uninstall) ===")
     print("This will permanently remove:")
     print(f"  - Virtualenv & CLI agents : {root / 'src' / 'LLMServer' / '.venv'}")
-    print(f"  - Engine sources & builds : {root / 'src' / 'llama.cpp'}, koboldcpp, ollama")
-    print(f"  - Prebuilt binaries/venvs : {root / 'bin' / '*'} (including bin/macos/mlx-venv)")
+    print(f"  - Engine sources & builds : {root / 'src' / 'llama.cpp'}, unsloth, strata, basalt")
+    print(f"  - Prebuilt binaries/venvs : {root / 'bin' / '*'} (including mlx-venv & unsloth-venv)")
     print(f"  - Config & Logs           : {root / 'config'}, {root / 'logs'}")
     print(f"  - Downloaded models (opt) : {root / 'models'} (GGUF & MLX)")
 
@@ -2418,10 +2388,13 @@ def uninstall_all(
     except Exception as exc:
         print(f"WARNING: harness config cleanup failed during uninstall: {exc}", file=sys.stderr)
 
-    # 1. Remove virtualenv and engine source directories
+    # 1. Remove virtualenv and engine source directories (including legacy koboldcpp/ollama for clean upgrades)
     dirs_to_remove = [
         root / 'src' / 'LLMServer' / '.venv',
         root / 'src' / 'llama.cpp',
+        root / 'src' / 'unsloth',
+        root / 'src' / 'strata',
+        root / 'src' / 'basalt',
         root / 'src' / 'koboldcpp',
         root / 'src' / 'ollama',
         root / 'bin' / 'windows',
@@ -2481,7 +2454,12 @@ def uninstall_all(
     return True
 
 
-def main(non_interactive: bool = False, uninstall: bool = False, remove_models: bool = False):
+def main(
+    non_interactive: bool = False,
+    uninstall: bool = False,
+    remove_models: bool = False,
+    engines: Optional[List[str]] = None,
+):
     if uninstall:
         # Propagate the uninstaller's return code so __main__ can exit non-zero on failure.
         return uninstall_all(non_interactive=non_interactive, remove_models=remove_models)
@@ -2491,40 +2469,95 @@ def main(non_interactive: bool = False, uninstall: bool = False, remove_models: 
     print_hardware_and_package_report(hw)
 
     accel = hw['gpu']['acceleration']
+    requested_engines = {e.strip().lower() for e in (engines or []) if e.strip()}
 
-    # 2. Prompt per engine (compile from source in src/ vs prebuilt binary in bin/)
-    engines = [
-        ('llama.cpp', get_llama_server_binary()),
-        ('koboldcpp', get_koboldcpp_binary()),
-        ('ollama', get_ollama_binary()),
-    ]
-
-    selections = {}
-    for eng_name, existing_bin in engines:
-        exists_note = f" [Already present at {existing_bin}]" if existing_bin.is_file() else " [Not installed]"
-        print(f"\nBackend Engine: {eng_name}{exists_note}")
-        print(f"  [1] Compile from source in src/{eng_name} (auto-tuned via config/hardware.json)")
-        print(f"  [2] Download prebuilt binary into bin/")
-        print(f"  [3] Skip (keep current)")
-        default_opt = '3' if existing_bin.is_file() else ('1' if eng_name != 'ollama' else '2')
-        selections[eng_name] = _prompt_choice(
-            f"Choose action for {eng_name} (1/2/3)",
+    # 2. Prompt per engine
+    llama_bin = get_llama_server_binary()
+    llama_note = f" [Already present at {llama_bin}]" if llama_bin.is_file() else " [Not installed]"
+    print(f"\nBackend Engine: llama.cpp{llama_note}")
+    print("  [1] Compile from source in src/llama.cpp (auto-tuned via config/hardware.json)")
+    print("  [2] Download prebuilt binary into bin/")
+    print("  [3] Skip (keep current)")
+    llama_default = '3' if llama_bin.is_file() else '1'
+    if non_interactive and requested_engines and 'llama.cpp' not in requested_engines and 'llamacpp' not in requested_engines:
+        llama_choice = '3'
+    else:
+        llama_choice = _prompt_choice(
+            "Choose action for llama.cpp (1/2/3)",
             ['1', '2', '3'],
-            default=default_opt,
+            default=llama_default,
             non_interactive=non_interactive,
         )
 
-    needs_llama_src = selections['llama.cpp'] == '1'
-    needs_kobold_src = selections['koboldcpp'] == '1'
-    needs_ollama_src = selections['ollama'] == '1'
+    unsloth_choice = '2'
+    if is_unsloth_supported(hw):
+        unsloth_py = get_unsloth_python()
+        u_note = f" [Already present at {unsloth_py}]" if unsloth_py.is_file() else " [Not installed]"
+        print(f"\nBackend Engine: unsloth (HF / 4-bit source install){u_note}")
+        print("  [1] Install / upgrade from source in isolated bin/<plat>/unsloth-venv")
+        print("  [2] Skip (opt-in)")
+        if non_interactive and 'unsloth' in requested_engines:
+            unsloth_choice = '1'
+        else:
+            unsloth_choice = _prompt_choice(
+                "Choose action for unsloth (1/2)",
+                ['1', '2'],
+                default='2',
+                non_interactive=non_interactive,
+            )
+
+    strata_srv = get_strata_server_script()
+    strata_bin = get_strata_binary()
+    s_ready = strata_srv.is_file() and strata_bin.is_file()
+    s_note = f" [Already present at {strata_bin}]" if s_ready else " [Not installed]"
+    print(f"\nBackend Engine: strata (GGUF MoE tiering source build){s_note}")
+    print("  [1] Build / upgrade from source in src/strata")
+    print("  [2] Skip (opt-in)")
+    if non_interactive and 'strata' in requested_engines:
+        strata_choice = '1'
+    else:
+        strata_choice = _prompt_choice(
+            "Choose action for strata (1/2)",
+            ['1', '2'],
+            default='2',
+            non_interactive=non_interactive,
+        )
+
+    basalt_choice = '2'
+    if is_basalt_supported(hw):
+        basalt_bin = get_basalt_binary()
+        b_note = f" [Already present at {basalt_bin}]" if basalt_bin.is_file() else " [Not installed]"
+        print(f"\nBackend Engine: basalt (.basalt packs, NVIDIA CUDA source build){b_note}")
+        print("  [1] Build / upgrade from source in src/basalt")
+        print("  [2] Skip (opt-in)")
+        if non_interactive and 'basalt' in requested_engines:
+            basalt_choice = '1'
+        else:
+            basalt_choice = _prompt_choice(
+                "Choose action for basalt (1/2)",
+                ['1', '2'],
+                default='2',
+                non_interactive=non_interactive,
+            )
+
+    needs_llama_src = llama_choice == '1'
+    needs_unsloth_src = unsloth_choice == '1'
+    needs_strata_src = strata_choice == '1'
+    needs_basalt_src = basalt_choice == '1'
 
     # 3. Verify build requirements for selected source compilations & ask permission to auto-install
-    reqs = inspect_requirements(needs_llama_src, needs_kobold_src, needs_ollama_src, accel)
+    reqs = inspect_requirements(
+        needs_llama_src,
+        needs_unsloth_src=needs_unsloth_src,
+        needs_strata_src=needs_strata_src,
+        needs_basalt_src=needs_basalt_src,
+        accel=accel,
+    )
     can_compile = verify_and_install_requirements(reqs, non_interactive=non_interactive)
 
     # 4. Execute engine compilation or download
     failed_engines: List[str] = []
-    if selections['llama.cpp'] == '1':
+    if llama_choice == '1':
         if can_compile:
             ok = compile_llama_cpp(accel)
             if not ok:
@@ -2535,36 +2568,21 @@ def main(non_interactive: bool = False, uninstall: bool = False, remove_models: 
             ok = download_prebuilt_llama_cpp(accel)
         if not ok:
             failed_engines.append('llama.cpp')
-    elif selections['llama.cpp'] == '2':
+    elif llama_choice == '2':
         if not download_prebuilt_llama_cpp(accel):
             failed_engines.append('llama.cpp')
 
-    if selections['koboldcpp'] == '1':
-        if can_compile:
-            ok = compile_koboldcpp(accel)
-        else:
-            print("Skipping koboldcpp source build; downloading prebuilt binary...")
-            ok = download_prebuilt_koboldcpp(accel)
-        if not ok:
-            failed_engines.append('koboldcpp')
-    elif selections['koboldcpp'] == '2':
-        if not download_prebuilt_koboldcpp(accel):
-            failed_engines.append('koboldcpp')
+    if unsloth_choice == '1':
+        if not install_unsloth_source(hw, upgrade=get_unsloth_python().is_file()):
+            failed_engines.append('unsloth')
 
-    if selections['ollama'] == '1':
-        if can_compile and shutil.which('go'):
-            ok = compile_ollama(accel)
-            if not ok:
-                print("Falling back to prebuilt Ollama binary...")
-                ok = download_prebuilt_ollama()
-        else:
-            print("Go compiler not present; downloading prebuilt Ollama binary...")
-            ok = download_prebuilt_ollama()
-        if not ok:
-            failed_engines.append('ollama')
-    elif selections['ollama'] == '2':
-        if not download_prebuilt_ollama():
-            failed_engines.append('ollama')
+    if strata_choice == '1':
+        if not (can_compile and build_strata_source(hw, upgrade=get_strata_dir().is_dir())):
+            failed_engines.append('strata')
+
+    if basalt_choice == '1':
+        if not (can_compile and build_basalt_source(hw, upgrade=get_basalt_dir().is_dir())):
+            failed_engines.append('basalt')
 
     if is_apple_silicon():
         mlx_py = get_mlx_python()
@@ -2606,8 +2624,9 @@ def main(non_interactive: bool = False, uninstall: bool = False, remove_models: 
     print("\n=== Configuration Database Updated (config/config.json & config/hardware.json) ===")
     print(f"  Hardware Profile : {HARDWARE_FILE}")
     print(f"  llama.cpp        : {cfg['binaries']['llama_cpp']} (ready={cfg['binaries']['llama_cpp_exists']})")
-    print(f"  koboldcpp        : {cfg['binaries']['koboldcpp']} (ready={cfg['binaries']['koboldcpp_exists']})")
-    print(f"  ollama           : {cfg['binaries']['ollama']} (ready={cfg['binaries']['ollama_exists']})")
+    print(f"  unsloth          : {cfg['binaries']['unsloth_python']} (ready={cfg['binaries']['unsloth_exists']})")
+    print(f"  strata           : {cfg['binaries']['strata']} (ready={cfg['binaries']['strata_exists']})")
+    print(f"  basalt           : {cfg['binaries']['basalt']} (ready={cfg['binaries']['basalt_exists']})")
     if is_apple_silicon() or cfg['binaries'].get('mlx_exists'):
         print(f"  mlx (mlx-lm)     : {cfg['binaries']['mlx_python']} (ready={cfg['binaries']['mlx_exists']})")
     for name in ('opencode', 'claude', 'codex'):
@@ -2623,4 +2642,10 @@ if __name__ == '__main__':
     non_int = '--non-interactive' in sys.argv or '-y' in sys.argv or '--yes' in sys.argv
     uninst = '--uninstall' in sys.argv
     rm_models = '--full' in sys.argv or '--remove-models' in sys.argv
-    sys.exit(0 if main(non_interactive=non_int, uninstall=uninst, remove_models=rm_models) is not False else 1)
+    eng_list: List[str] = []
+    for idx, arg in enumerate(sys.argv[1:], start=1):
+        if arg.startswith('--engines='):
+            eng_list.extend(arg.split('=', 1)[1].split(','))
+        elif arg == '--engines' and idx + 1 < len(sys.argv):
+            eng_list.extend(sys.argv[idx + 1].split(','))
+    sys.exit(0 if main(non_interactive=non_int, uninstall=uninst, remove_models=rm_models, engines=eng_list or None) is not False else 1)

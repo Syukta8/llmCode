@@ -32,7 +32,7 @@ INDEXABLE_EXTENSIONS = {
 IGNORED_DIRS = {
     '.git', '.hg', '.svn', '__pycache__', '.venv', 'venv', 'env',
     'node_modules', 'dist', 'build', 'build-cuda', 'build-metal',
-    'models', 'logs', 'config', 'ollama_dist', '.idea', '.vscode', '.next', 'target',
+    'models', 'logs', 'config', '.idea', '.vscode', '.next', 'target',
     '.ssh', '.aws', '.gnupg', '.kube',
 }
 

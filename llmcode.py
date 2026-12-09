@@ -35,10 +35,8 @@ from src.common.paths import (
     PID_FILE,
     discover_agents,
     build_binary_env,
-    get_koboldcpp_binary,
     get_llama_server_binary,
     get_mlx_python,
-    get_ollama_binary,
     is_apple_silicon,
     sync_config,
     write_secret,
@@ -262,7 +260,7 @@ def cmd_check_update(args):
     elif choice == '2':
         print("\nSelect modules to reinstall (comma-separated, e.g. 1,3 or 'all'):")
         print("  [1] Python dependencies (requirements.txt)")
-        print("  [2] Backend engines (llama.cpp, koboldcpp, ollama)")
+        print("  [2] Backend engines (llama.cpp, unsloth, strata, basalt, mlx)")
         print("  [3] Coding agent CLIs (OpenCode, Claude, Codex in .venv)")
         print("  [4] Agent configurations (Claude settings.json, Codex TOML)")
         sub_input = input("Enter selection [1,4]: ").strip() or "1,4"
@@ -418,7 +416,7 @@ def cmd_download(args):
         '14b': ('Qwen/Qwen2.5-Coder-14B-Instruct-GGUF', 'qwen2.5-coder-14b-instruct-q4_0.gguf'),
     }
 
-    is_mlx = fmt == 'mlx' or (
+    is_snapshot = fmt in ('mlx', 'hf') or (
         fmt == 'auto'
         and not args.filename
         and (
@@ -427,14 +425,14 @@ def cmd_download(args):
         )
     )
 
-    if is_mlx:
+    if is_snapshot:
         repo = args.repo or MLX_MODELS.get(args.model.lower(), args.model if _is_valid_hf_repo(args.model or '') else '')
         if not repo or not _is_valid_hf_repo(repo):
-            print(f"Unknown MLX preset '{args.model}'. Choose from: 4b, 7b, 14b, or pass --repo org/repo --format mlx.")
+            print(f"Unknown HF/MLX preset '{args.model}'. Choose from: 4b, 7b, 14b, or pass --repo org/repo --format {fmt}.")
             return 1
         dest_dir = MODEL_DIR / repo.replace('/', '__')
         if (dest_dir / 'config.json').is_file() and any(dest_dir.glob('*.safetensors')):
-            print(f"MLX model already exists at: {dest_dir}")
+            print(f"HF/MLX model already exists at: {dest_dir}")
             return 0
         return _download_mlx_snapshot(repo, dest_dir)
 
@@ -1107,13 +1105,13 @@ def main():
     p_dl.add_argument("model", nargs="?", default="7b", help="Preset: 4b, 7b, 14b, or HF repo ID")
     p_dl.add_argument("--repo", default="", help="Hugging Face repo ID")
     p_dl.add_argument("--filename", default="", help="GGUF filename")
-    p_dl.add_argument("--format", default="auto", choices=["auto", "gguf", "mlx"], help="Model format (auto, gguf, mlx)")
+    p_dl.add_argument("--format", default="auto", choices=["auto", "gguf", "mlx", "hf"], help="Model format (auto, gguf, mlx, hf)")
     p_dl.set_defaults(func=cmd_download)
 
     # serve
-    p_serve = subparsers.add_parser("serve", help="Run llama-server or mlx_lm.server")
-    p_serve.add_argument("model", nargs="?", default="", help="Model name, substring, or HF repo ID (for MLX)")
-    p_serve.add_argument("--backend", default="llama.cpp", choices=["llama.cpp", "mlx"], help="Backend engine (llama.cpp or mlx)")
+    p_serve = subparsers.add_parser("serve", help="Run llama-server, unsloth, strata, basalt, or mlx_lm.server")
+    p_serve.add_argument("model", nargs="?", default="", help="Model name, substring, or HF repo ID (for MLX/Unsloth)")
+    p_serve.add_argument("--backend", default="llama.cpp", choices=["llama.cpp", "unsloth", "strata", "basalt", "mlx"], help="Backend engine")
     p_serve.add_argument("--layers", type=int, default=8, help="GPU layers to offload")
     p_serve.add_argument("--context", type=int, default=8192, help="Per-slot context size")
     p_serve.add_argument("--parallel", type=int, default=1, help="Parallel decoding slots (--parallel N)")

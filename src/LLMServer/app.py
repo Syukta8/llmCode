@@ -17,6 +17,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.common.paths import (
     API_KEY_FILE,
     AGENT_ENV_FILE,
+    BASALT_RUNTIME_CONFIG,
     DASH_TOKEN_FILE,
     CONFIG_DIR as STORE,
     CONFIG_FILE,
@@ -25,14 +26,21 @@ from src.common.paths import (
     HARDWARE_FILE,
     MODEL_DIR,
     LOG_FILE,
+    STRATA_RUNTIME_CONFIG,
+    _atomic_write_json,
     build_binary_env,
+    get_basalt_binary,
+    get_basalt_convert_script,
     get_llama_server_binary,
-    get_koboldcpp_binary,
     get_mlx_python,
-    get_ollama_binary,
     get_selected_agents,
     get_standard_alias,
+    get_strata_binary,
+    get_strata_server_script,
+    get_unsloth_python,
     is_apple_silicon,
+    is_basalt_supported,
+    is_unsloth_supported,
     load_config,
     load_hardware,
     no_window_kwargs,
@@ -235,6 +243,11 @@ def _persist_deploy_settings(params: Any, model_path_override: Optional[str] = N
         'last_mlx_max_tokens': getattr(params, 'mlx_max_tokens', 4096),
         'last_mlx_draft_model': getattr(params, 'mlx_draft_model', ''),
         'last_mlx_trust_remote_code': bool(getattr(params, 'mlx_trust_remote_code', False)),
+        'last_unsloth_load_in_4bit': bool(getattr(params, 'unsloth_load_in_4bit', True)),
+        'last_unsloth_dtype': getattr(params, 'unsloth_dtype', 'auto'),
+        'last_unsloth_max_tokens': int(getattr(params, 'unsloth_max_tokens', 4096) or 4096),
+        'last_unsloth_trust_remote_code': bool(getattr(params, 'unsloth_trust_remote_code', False)),
+        'last_basalt_ple_io': getattr(params, 'basalt_ple_io', 'auto'),
         # P1-11: keep explicit DSpark draft-tuning overrides in persisted custom_flags while that run is active.
         'last_custom_flags': serialize_flags(sanitize_managed_custom_flags(
             parse_and_sanitize_custom_flags(params.custom_flags or ''), preserve_draft_tuning=dspark_active,
@@ -550,7 +563,7 @@ def append_log(message: str):
 
 class Deploy(BaseModel):
     path: str
-    backend: str = Field(default='llama.cpp', pattern=r'^(llama\.cpp|koboldcpp|ollama|mlx)$')
+    backend: str = Field(default='llama.cpp', pattern=r'^(llama\.cpp|unsloth|strata|basalt|mlx)$')
     alias: str = Field(default='llamacpp', pattern=r'^[a-zA-Z0-9_.-]{1,90}$')
     layers: int = Field(default=8, ge=0, le=999)
     context: int = Field(default=8192, ge=512, le=1048576)
@@ -581,7 +594,27 @@ class Deploy(BaseModel):
     mlx_max_tokens: int = Field(default=4096, ge=1, le=1048576)
     mlx_draft_model: str = ''
     mlx_trust_remote_code: bool = False
+    unsloth_load_in_4bit: bool = True
+    unsloth_dtype: str = Field(default='auto', pattern=r'^(auto|bfloat16|float16)$')
+    unsloth_max_tokens: int = Field(default=4096, ge=1, le=1048576)
+    unsloth_trust_remote_code: bool = False
+    basalt_ple_io: str = Field(default='auto', pattern=r'^(auto|ram|gpu)$')
+    mlx_draft_model: str = ''
+    mlx_trust_remote_code: bool = False
+    unsloth_load_in_4bit: bool = True
+    unsloth_dtype: str = Field(default='auto', pattern=r'^(auto|bfloat16|float16)$')
+    unsloth_max_tokens: int = Field(default=4096, ge=1, le=1048576)
+    unsloth_trust_remote_code: bool = False
+    basalt_ple_io: str = Field(default='auto', pattern=r'^(auto|ram|gpu)$')
     custom_flags: str = ''
+
+
+class BasaltConvertRequest(BaseModel):
+    gguf_path: str
+    mmproj_path: str = ''
+    mtp_path: str = ''
+    out_name: str = ''
+    name: str = ''
 
 
 class Download(BaseModel):
@@ -604,7 +637,7 @@ class HarnessLaunch(BaseModel):
     harness: str = Field(default='opencode', pattern=r'^(opencode|claude|codex)$')
     project_dir: str
     model_path: str = ''
-    backend: str = Field(default='llama.cpp', pattern=r'^(llama\.cpp|koboldcpp|ollama|mlx)$')
+    backend: str = Field(default='llama.cpp', pattern=r'^(llama\.cpp|unsloth|strata|basalt|mlx)$')
     alias: str = Field(default='llamacpp', pattern=r'^[a-zA-Z0-9_.-]{1,90}$')
     layers: int = Field(default=8, ge=0, le=999)
     context: int = Field(default=8192, ge=512, le=1048576)
@@ -635,9 +668,22 @@ class HarnessLaunch(BaseModel):
     mlx_max_tokens: int = Field(default=4096, ge=1, le=1048576)
     mlx_draft_model: str = ''
     mlx_trust_remote_code: bool = False
+    unsloth_load_in_4bit: bool = True
+    unsloth_dtype: str = Field(default='auto', pattern=r'^(auto|bfloat16|float16)$')
+    unsloth_max_tokens: int = Field(default=4096, ge=1, le=1048576)
+    unsloth_trust_remote_code: bool = False
+    basalt_ple_io: str = Field(default='auto', pattern=r'^(auto|ram|gpu)$')
     custom_flags: str = ''
     restore_history: bool = False
     session_id: str = Field(default='', pattern=r'^[a-zA-Z0-9_-]{0,128}$')
+
+
+class BasaltConvertRequest(BaseModel):
+    gguf_path: str
+    mmproj_path: str = ''
+    mtp_path: str = ''
+    out_name: str = ''
+    name: str = ''
 
 
 class OpenCodeLaunch(HarnessLaunch):
@@ -726,9 +772,9 @@ def get_hf_dir_metadata(d: Path) -> Dict[str, Any]:
 
 
 def safe_model_path(path, backend: str = 'llama.cpp'):
-    """Validates a GGUF file path or, for MLX, a local safetensors directory under MODEL_DIR or HF repo ID."""
+    """Validates a GGUF file, .basalt pack, or HF safetensors dir / repo ID under MODEL_DIR."""
     raw = str(path or '').strip()
-    if backend == 'mlx':
+    if backend in ('mlx', 'unsloth'):
         if is_valid_hf_repo(raw) and not Path(raw).is_absolute():
             # Allow HF repo ID passthrough unless it points to an existing local dir inside MODEL_DIR
             local_cand = (MODEL_DIR / raw).resolve()
@@ -739,8 +785,13 @@ def safe_model_path(path, backend: str = 'llama.cpp'):
         if not p.is_relative_to(MODEL_DIR) or not is_hf_model_dir(p):
             raise HTTPException(
                 400,
-                'Choose an existing MLX model directory (config.json + *.safetensors) under models/ or a valid Hugging Face repo ID (org/repo)',
+                f'Choose an existing {backend} model directory (config.json + *.safetensors) under models/ or a valid Hugging Face repo ID (org/repo)',
             )
+        return p
+    if backend == 'basalt':
+        p = Path(raw).expanduser().resolve()
+        if not p.is_relative_to(MODEL_DIR) or not p.exists() or p.suffix.lower() != '.basalt':
+            raise HTTPException(400, 'Choose an existing .basalt model pack from the configured model directory')
         return p
     p = Path(raw).expanduser().resolve()
     if not p.is_relative_to(MODEL_DIR) or not p.is_file() or p.suffix.lower() != '.gguf':
@@ -947,6 +998,11 @@ def status():
         'health': health,
         'apple_silicon': is_apple_silicon(),
         'mlx_ready': bool(is_apple_silicon() and get_mlx_python().is_file()),
+        'unsloth_supported': is_unsloth_supported(),
+        'unsloth_ready': get_unsloth_python().is_file(),
+        'strata_ready': bool(get_strata_server_script().is_file() and get_strata_binary().is_file()),
+        'basalt_supported': is_basalt_supported(),
+        'basalt_ready': get_basalt_binary().is_file(),
         'proxy': proxy_status(),
         **system,
     }
@@ -1333,7 +1389,90 @@ def models():
                     'sibling_mmproj': None,
                     'sibling_dspark': None,
                 })
+        # Discover converted .basalt model packs (files or directories)
+        for bp in sorted(MODEL_DIR.rglob('*.basalt')):
+            if len(found) >= 500:
+                break
+            if any(part.startswith('.') for part in bp.relative_to(MODEL_DIR).parts):
+                continue
+            if bp.is_dir():
+                size_bytes = sum(f.stat().st_size for f in bp.rglob('*') if f.is_file())
+            elif bp.is_file():
+                size_bytes = bp.stat().st_size
+            else:
+                continue
+            st = bp.stat()
+            found.append({
+                'format': 'basalt',
+                'path': str(bp),
+                'name': bp.name,
+                'relative': bp.relative_to(MODEL_DIR).as_posix(),
+                'size_gb': round(size_bytes / 1e9, 2),
+                'size_bytes': size_bytes,
+                'modified': datetime.fromtimestamp(st.st_mtime).isoformat(timespec='minutes'),
+                'mmproj': False,
+                'dspark': False,
+                'split_shard': False,
+                'mtp_sidecar': False,
+                'architecture': '',
+                'context_length': 0,
+                'nextn_predict_layers': 0,
+                'block_count': 0,
+                'head_count_kv': 0,
+                'key_length': 128,
+                'value_length': 128,
+                'full_attention_interval': 0,
+                'sliding_window': 0,
+                'full_attention_layers': 0,
+                'swa_layers': 0,
+                'loop_count': 0,
+                'sibling_mmproj': None,
+                'sibling_dspark': None,
+            })
     return {'models': found, 'directory': str(MODEL_DIR)}
+
+
+@app.post('/api/basalt/convert')
+def basalt_convert(req: BasaltConvertRequest):
+    """Converts a local GGUF (and optional mmproj/mtp sidecars) into a .basalt pack under MODEL_DIR."""
+    convert_script = get_basalt_convert_script()
+    if not convert_script.is_file():
+        raise HTTPException(400, f'Basalt convert.py not found at {convert_script}. Build basalt first.')
+    gguf_path = safe_model_path(req.gguf_path, backend='llama.cpp')
+    out_raw = (req.out_name or '').strip()
+    if not out_raw:
+        stem = re.sub(r'-\d{5}-of-\d{5}$', '', gguf_path.stem)
+        out_path = (gguf_path.parent / f'{stem}.basalt').resolve()
+    else:
+        cand = Path(out_raw)
+        if cand.is_absolute() or '..' in cand.parts:
+            raise HTTPException(400, 'out_name must be a relative name under models/')
+        if not out_raw.lower().endswith('.basalt'):
+            out_raw += '.basalt'
+        out_path = (gguf_path.parent / out_raw).resolve()
+    if not out_path.is_relative_to(MODEL_DIR):
+        raise HTTPException(400, 'Output .basalt path escapes models/')
+
+    cmd = [sys.executable, str(convert_script), '--gguf', str(gguf_path), '--out', str(out_path)]
+    if req.mmproj_path.strip():
+        mm_p = Path(req.mmproj_path).expanduser().resolve()
+        if not mm_p.is_relative_to(MODEL_DIR) or not mm_p.is_file():
+            raise HTTPException(400, 'Invalid mmproj_path under models/')
+        cmd.extend(['--mmproj', str(mm_p)])
+    else:
+        cmd.append('--no-vision')
+    if req.mtp_path.strip():
+        mtp_p = Path(req.mtp_path).expanduser().resolve()
+        if not mtp_p.is_relative_to(MODEL_DIR) or not mtp_p.is_file():
+            raise HTTPException(400, 'Invalid mtp_path under models/')
+        cmd.extend(['--mtp-source', str(mtp_p)])
+    if req.name.strip():
+        cmd.extend(['--name', req.name.strip()])
+
+    res = subprocess.run(cmd, cwd=str(convert_script.parent), capture_output=True, text=True, timeout=1800, **no_window_kwargs())
+    if res.returncode != 0:
+        raise HTTPException(500, f'Basalt conversion failed: {(res.stderr or res.stdout)[-400:]}')
+    return {'ok': True, 'out_path': str(out_path)}
 
 
 def build_context_extension_flags(backend: str, preset: str, orig_ctx: int = 0) -> list:
@@ -1353,9 +1492,7 @@ def build_context_extension_flags(backend: str, preset: str, orig_ctx: int = 0) 
         return []
     stype, factor, inv_scale = scale_map[preset]
 
-    if backend == 'koboldcpp':
-        return ['--ropeconfig', inv_scale, '10000']
-    elif backend == 'llama.cpp':
+    if backend == 'llama.cpp':
         flags = ['--rope-scaling', stype, '--rope-scale', str(factor)]
         if stype == 'yarn':
             flags.extend(['--yarn-ext-factor', '-1.0'])
@@ -1365,75 +1502,20 @@ def build_context_extension_flags(backend: str, preset: str, orig_ctx: int = 0) 
     return []
 
 
-def _record_ollama_registration_error(msg: str, deploy_gen: Optional[int] = None) -> None:
-    """Surfaces an Ollama registration failure in the engine log AND /api/status (never a silent success)."""
-    append_log(f'[ollama] ERROR: model registration failed: {msg}')
-    with lock:
-        if deploy_gen is not None and _deploy_generation != deploy_gen:
-            return
-        active = runtime_state.get('active')
-        if isinstance(active, dict):
-            active['registration_error'] = msg
-
-
-def _register_ollama_model(proc_ref, alias_name: str, num_parallel: int = 1, deploy_gen: Optional[int] = None) -> None:
-    """
-    P1-7: register the GGUF with a freshly started Ollama daemon OUTSIDE the global request lock.
-
-    Aborts when a newer start/stop supersedes this deploy (`deploy_gen` captured under `lock` before spawn)
-    or the engine exits early, and records failures via `_record_ollama_registration_error`.
-    """
-    gen_at_spawn = deploy_gen if deploy_gen is not None else _deploy_generation
-    modelfile_path = STORE / 'Modelfile'
-    env = build_binary_env(get_ollama_binary())
-    env['OLLAMA_HOST'] = f'127.0.0.1:{PORT}'
-    env['OLLAMA_NUM_PARALLEL'] = str(max(1, int(num_parallel)))
-    try:
-        ready = False
-        deadline = time.time() + 15.0
-        while time.time() < deadline:
-            with lock:
-                if _deploy_generation != gen_at_spawn:
-                    append_log('[ollama] Registration aborted: deploy superseded.')
-                    return
-            try:
-                if proc_ref is not None and proc_ref.poll() is not None:
-                    _record_ollama_registration_error(f'engine exited (code {proc_ref.returncode}) before becoming ready', gen_at_spawn)
-                    return
-            except Exception:
-                pass
-            try:
-                with urllib.request.urlopen(f'http://127.0.0.1:{PORT}/api/tags', timeout=1):
-                    ready = True
-                    break
-            except Exception:
-                time.sleep(0.3)
-        if not ready:
-            _record_ollama_registration_error(f'Ollama did not become ready on 127.0.0.1:{PORT} within 15s', gen_at_spawn)
-            return
-        with lock:
-            if _deploy_generation != gen_at_spawn:
-                append_log('[ollama] Registration aborted before ollama create: deploy superseded.')
-                return
-        create_cmd = [str(get_ollama_binary()), 'create', alias_name, '-f', str(modelfile_path)]
-        subprocess.run(create_cmd, check=True, capture_output=True, timeout=120, env=env, **no_window_kwargs())
-        append_log('[ollama] Model registered with the local daemon.')
-    except Exception as e:
-        _record_ollama_registration_error(str(e), gen_at_spawn)
-
-
 def launch_backend_process(backend, path, params):
-    """Launch llama.cpp, koboldcpp, ollama, or mlx on port PORT with standard alias, parallel slot scaling, and binary flag probing."""
+    """Launch llama.cpp, unsloth, strata, basalt, or mlx on port PORT with standard alias and PID registration."""
     global proc, log_handle
     sync_config()
     server_bin = get_llama_server_binary()
-    kobold_bin = get_koboldcpp_binary()
-    ollama_bin = get_ollama_binary()
+    unsloth_py = get_unsloth_python()
+    strata_bin = get_strata_binary()
+    strata_srv = get_strata_server_script()
+    basalt_bin = get_basalt_binary()
     mlx_py = get_mlx_python()
 
-    # Standardize alias to llamacpp / koboldcpp / ollama / mlx unless user explicitly customized it
+    # Standardize alias to llamacpp / unsloth / strata / basalt / mlx unless user explicitly customized it
     std_alias = get_standard_alias(backend)
-    if not getattr(params, 'alias', '') or params.alias in ('local-qwen', 'llamacpp', 'koboldcpp', 'ollama', 'mlx'):
+    if not getattr(params, 'alias', '') or params.alias in ('local-qwen', 'llamacpp', 'unsloth', 'strata', 'basalt', 'mlx', 'koboldcpp', 'ollama'):
         params.alias = std_alias
 
     parallel_slots = max(1, int(getattr(params, 'parallel', 1) or 1))
@@ -1493,7 +1575,7 @@ def launch_backend_process(backend, path, params):
 
     key = rotate_api_key()
     lan = bool(getattr(params, 'lan_access', False))
-    bind_host = '127.0.0.1' if backend in ('ollama', 'mlx') or not lan else '0.0.0.0'
+    bind_host = '127.0.0.1' if backend in ('mlx', 'unsloth', 'basalt') or not lan else '0.0.0.0'
 
     if backend == 'mlx':
         if not is_apple_silicon():
@@ -1520,69 +1602,89 @@ def launch_backend_process(backend, path, params):
             args.append('--trust-remote-code')
         args.extend(custom_args)
 
-    elif backend == 'koboldcpp':
-        if not kobold_bin.is_file():
-            raise HTTPException(400, f'koboldcpp not found at {kobold_bin}')
-        supported = get_binary_supported_flags(kobold_bin)
-        base_cmd = [sys.executable, str(kobold_bin)] if kobold_bin.suffix.lower() == '.py' else [str(kobold_bin)]
-        args = base_cmd + [
+    elif backend == 'unsloth':
+        if not is_unsloth_supported():
+            raise HTTPException(400, 'Unsloth backend requires Windows/Linux with NVIDIA CUDA, AMD ROCm, or Intel XPU GPU.')
+        if not unsloth_py.is_file():
+            raise HTTPException(400, f'unsloth-venv not found at {unsloth_py}. Run setup with --engines unsloth first.')
+        if getattr(params, 'unsloth_trust_remote_code', False) and not _is_loopback_bind():
+            raise HTTPException(403, 'unsloth_trust_remote_code is disabled when dashboard is bound to non-loopback host')
+        unsloth_srv = Path(__file__).resolve().parent / 'unsloth_server.py'
+        unsloth_max_tokens = max(1, int(getattr(params, 'unsloth_max_tokens', 4096) or 4096))
+        unsloth_dtype = getattr(params, 'unsloth_dtype', 'auto') or 'auto'
+        args = [
+            str(unsloth_py),
+            str(unsloth_srv),
             '--model', str(path),
+            '--alias', params.alias,
+            '--host', '127.0.0.1',
             '--port', str(PORT),
-            '--contextsize', str(effective_ctx),
-            '--gpulayers', str(params.layers),
-            '--threads', str(params.threads),
-            '--blasbatchsize', str(params.batch),
-            '--usemmap',
-            '--skiplauncher', '--quiet', '--host', bind_host,
-            '--password', key,
+            '--max-seq-length', str(effective_ctx),
+            '--dtype', unsloth_dtype,
+            '--max-tokens', str(unsloth_max_tokens),
+            '--load-in-4bit' if getattr(params, 'unsloth_load_in_4bit', True) else '--no-load-in-4bit',
         ]
-        flavor_file = kobold_bin.parent / 'koboldcpp.flavor'
-        flavor = flavor_file.read_text(encoding='utf-8').strip().lower() if flavor_file.is_file() else ''
-        can_use_cuda = (
-            params.layers > 0
-            and sys.platform != 'darwin'
-            and flavor != 'cpu'
-            and 'nocuda' not in kobold_bin.name.lower()
-            and (not supported or '--usecuda' in supported)
-        )
-        if can_use_cuda:
-            args.append('--usecuda')
-        if params.flash_attn == 'on' and (not supported or '--flashattention' in supported):
-            args.append('--flashattention')
-        if params.kv_cache == 'q8_0' and (not supported or '--quantkv' in supported):
-            args.extend(['--quantkv', '1'])
-        elif params.kv_cache == 'q4_0' and (not supported or '--quantkv' in supported):
-            args.extend(['--quantkv', '2'])
-        if parallel_slots > 1 and (not supported or '--multiuser' in supported):
-            args.extend(['--multiuser', str(parallel_slots)])
-        # KoboldCpp does not have a standalone --embeddings flag (only --embeddingsmodel).
-        # We omit it to prevent CLI parameter errors.
-        args.extend(ext_flags)
+        if getattr(params, 'unsloth_trust_remote_code', False):
+            args.append('--trust-remote-code')
         args.extend(custom_args)
 
-    elif backend == 'ollama':
-        if not ollama_bin.is_file():
-            raise HTTPException(400, f'ollama binary not found at {ollama_bin}')
-        # P1-19: reject CR/LF so a crafted path cannot inject Modelfile directives (FROM/PARAMETER smuggling).
-        if isinstance(path, Path) and ('\r' in str(path) or '\n' in str(path)):
-            raise HTTPException(400, 'Model path must not contain carriage returns or newlines.')
-        modelfile_path = STORE / 'Modelfile'
-        modelfile_content = [
-            # P1-19: quote the FROM target so spaces/parens in model paths cannot break Modelfile parsing.
-            f'FROM "{Path(path).as_posix()}"',
-            f"PARAMETER num_ctx {effective_ctx}",
-            f"PARAMETER num_gpu {params.layers}",
-            f"PARAMETER num_thread {params.threads}",
-            f"PARAMETER temperature {params.temp}",
-            f"PARAMETER top_p {params.top_p}",
-            f"PARAMETER top_k {params.top_k}",
-            f"PARAMETER repeat_penalty {params.repeat_penalty}",
+    elif backend == 'strata':
+        if not strata_srv.is_file():
+            raise HTTPException(400, f'Strata server script not found at {strata_srv}. Build strata first.')
+        if not strata_bin.is_file():
+            raise HTTPException(400, f'Strata binary not found at {strata_bin}. Build strata first.')
+        runtime_cfg = {
+            'model': str(path),
+            'alias': params.alias,
+            'context': effective_ctx,
+            'layers': params.layers,
+            'threads': params.threads,
+            'parallel': parallel_slots,
+            'batch': params.batch,
+            'temp': params.temp,
+            'top_p': params.top_p,
+            'top_k': params.top_k,
+            'min_p': params.min_p,
+            'repeat_penalty': params.repeat_penalty,
+            'extra_args': custom_args,
+        }
+        _atomic_write_json(STRATA_RUNTIME_CONFIG, runtime_cfg)
+        args = [
+            sys.executable,
+            str(strata_srv),
+            '--engine', 'strata',
+            '--config', str(STRATA_RUNTIME_CONFIG),
+            '--host', bind_host,
+            '--port', str(PORT),
         ]
-        if getattr(params, 'reasoning', True):
-            modelfile_content.append("PARAMETER think true")
-        modelfile_path.write_text("\n".join(modelfile_content) + "\n", encoding='utf-8')
-        # P1-19: custom_args carry llama.cpp/koboldcpp semantics (flag names ollama serve rejects); never forward them.
-        args = [str(ollama_bin), 'serve']
+
+    elif backend == 'basalt':
+        if not is_basalt_supported():
+            raise HTTPException(400, 'Basalt backend requires Windows/Linux with NVIDIA CUDA GPU.')
+        if not basalt_bin.is_file():
+            raise HTTPException(400, f'Basalt binary not found at {basalt_bin}. Build basalt first.')
+        ple_io = getattr(params, 'basalt_ple_io', 'auto') or 'auto'
+        basalt_cfg = {
+            'model': str(path),
+            'alias': params.alias,
+            'server': {'host': '127.0.0.1', 'port': PORT},
+            'context': effective_ctx,
+            'temp': params.temp,
+            'top_p': params.top_p,
+            'top_k': params.top_k,
+            'ple_io': ple_io,
+        }
+        _atomic_write_json(BASALT_RUNTIME_CONFIG, basalt_cfg)
+        args = [
+            str(basalt_bin),
+            'serve',
+            '--config', str(BASALT_RUNTIME_CONFIG),
+            '--host', '127.0.0.1',
+            '--port', str(PORT),
+        ]
+        if ple_io in ('ram', 'gpu'):
+            args.extend(['--ple-io', ple_io])
+        args.extend(custom_args)
 
     else:  # default llama.cpp
         if not server_bin.is_file():
@@ -1673,12 +1775,13 @@ def launch_backend_process(backend, path, params):
     log_handle.write(f'[COMMAND] {cmd_str}\n')
     log_handle.flush()
 
-    bin_target = Path(args[1] if len(args) > 1 and args[0] == sys.executable and args[1] != '-m' else args[0]).resolve()
+    bin_target = Path(args[1] if len(args) > 1 and args[0] in (sys.executable, str(unsloth_py)) and args[1] != '-m' else args[0]).resolve()
     bin_parent = str(bin_target.parent)
     env = build_binary_env(bin_target)
-    if backend == 'ollama':
-        env['OLLAMA_HOST'] = f'127.0.0.1:{PORT}'
-        env['OLLAMA_NUM_PARALLEL'] = str(parallel_slots)
+    if backend == 'unsloth':
+        env['LLMCODE_ENGINE_KEY'] = key
+    elif backend == 'strata':
+        env['STRATA_API_KEY'] = key
 
     try:
         proc = subprocess.Popen(
@@ -1720,7 +1823,7 @@ def launch_backend_process(backend, path, params):
         'backend': backend,
         'name': display_name,
         'path': str(path),
-        'upstream_model': str(path) if backend == 'mlx' else None,
+        'upstream_model': str(path) if backend in ('mlx', 'unsloth') else None,
         'alias': params.alias,
         'layers': params.layers,
         'context': per_slot_ctx,
@@ -1758,18 +1861,15 @@ def launch_backend_process(backend, path, params):
         'mlx_max_tokens': int(getattr(params, 'mlx_max_tokens', 4096) or 4096),
         'mlx_draft_model': (getattr(params, 'mlx_draft_model', '') or '').strip(),
         'mlx_trust_remote_code': bool(getattr(params, 'mlx_trust_remote_code', False)),
+        'unsloth_load_in_4bit': bool(getattr(params, 'unsloth_load_in_4bit', True)),
+        'unsloth_dtype': getattr(params, 'unsloth_dtype', 'auto'),
+        'unsloth_max_tokens': int(getattr(params, 'unsloth_max_tokens', 4096) or 4096),
+        'unsloth_trust_remote_code': bool(getattr(params, 'unsloth_trust_remote_code', False)),
+        'basalt_ple_io': getattr(params, 'basalt_ple_io', 'auto'),
         'custom_flags': serialize_flags(custom_args),
         'spec_auto_disabled': stripped_spec,
     }
     runtime_state['pid'] = proc.pid
-    if backend == 'ollama':
-        # P1-7: spawn background registration AFTER runtime_state['active'] is set and with deploy_gen captured under lock.
-        threading.Thread(
-            target=_register_ollama_model,
-            args=(proc, getattr(params, 'alias', 'ollama') or 'ollama', parallel_slots, _deploy_generation),
-            daemon=True,
-            name='ollama-register',
-        ).start()
     return args
 
 
@@ -1793,7 +1893,7 @@ def _sync_harness_configs_sync(
     proxy_port = PORT + PROXY_PORT_OFFSET
 
     if want_opencode:
-        oc_port = proxy_port if backend == 'mlx' else PORT
+        oc_port = proxy_port if backend in ('mlx', 'unsloth', 'basalt') else PORT
         try:
             write_opencode_config(None, alias, oc_port, context_limit=context)
         except Exception as exc:
@@ -1815,8 +1915,9 @@ def _sync_external_harnesses(
     want_opencode = 'opencode' in selected or bool(cfg.get('agents', {}).get('opencode_installed'))
     want_claude = 'claude' in selected or bool(cfg.get('agents', {}).get('claude_installed'))
     want_codex = 'codex' in selected or bool(cfg.get('agents', {}).get('codex_installed'))
-    need_mlx_proxy = backend == 'mlx' and (lan_access or want_opencode or want_claude or want_codex)
-    if not (want_claude or want_codex or need_mlx_proxy):
+    is_loopback_proxied = backend in ('mlx', 'unsloth', 'basalt')
+    need_proxy = is_loopback_proxied and (lan_access or want_opencode or want_claude or want_codex)
+    if not (want_claude or want_codex or need_proxy):
         return
 
     # Abort if a newer /api/start or /api/stop superseded this deploy before we began.
@@ -1825,7 +1926,7 @@ def _sync_external_harnesses(
             return
 
     key = expected_key or ''
-    proxy_bind = '0.0.0.0' if (backend == 'mlx' and lan_access) else '127.0.0.1'
+    proxy_bind = '0.0.0.0' if (is_loopback_proxied and lan_access) else '127.0.0.1'
 
     # Engine readiness first: harness configs must point at a verified-live endpoint, not a spawning one.
     if not _wait_engine_ready(proc, deploy_gen):
@@ -1833,19 +1934,19 @@ def _sync_external_harnesses(
         return
 
     proxy_url: Optional[str] = None
-    if want_claude or backend != 'llama.cpp' or need_mlx_proxy:
+    if want_claude or backend != 'llama.cpp' or need_proxy:
         try:
             with lock:
                 if deploy_gen is not None and _deploy_generation != deploy_gen:
                     append_log('[harness-sync] Aborted: deploy superseded before proxy start.')
                     return
-            if backend == 'mlx':
+            if is_loopback_proxied:
                 proxy_url = ensure_litellm_proxy(
                     f'http://127.0.0.1:{PORT}',
                     PORT,
                     alias,
                     key,
-                    upstream_model=upstream_model,
+                    upstream_model=upstream_model if backend in ('mlx', 'unsloth') else None,
                     bind_host=proxy_bind,
                 )
             else:
@@ -2342,7 +2443,7 @@ def launch_harness_by_id(harness_id: str, params: HarnessLaunch) -> Dict[str, An
         raise HTTPException(400, 'No supported terminal emulator found')
 
     std_alias = get_standard_alias(params.backend)
-    if not params.alias or params.alias in ('local-qwen', 'llamacpp', 'koboldcpp', 'ollama', 'mlx'):
+    if not params.alias or params.alias in ('local-qwen', 'llamacpp', 'unsloth', 'strata', 'basalt', 'mlx', 'koboldcpp', 'ollama'):
         params.alias = std_alias
 
     auto_started_proc = None
@@ -2378,12 +2479,13 @@ def launch_harness_by_id(harness_id: str, params: HarnessLaunch) -> Dict[str, An
 
     active_info = runtime_state.get('active') or {}
     active_backend = active_info.get('backend', params.backend)
-    upstream_model = active_info.get('upstream_model') if active_backend == 'mlx' else None
-    proxy_bind = '0.0.0.0' if (active_backend == 'mlx' and active_info.get('lan_access')) else '127.0.0.1'
+    is_loopback_proxied = active_backend in ('mlx', 'unsloth', 'basalt')
+    upstream_model = active_info.get('upstream_model') if active_backend in ('mlx', 'unsloth') else None
+    proxy_bind = '0.0.0.0' if (is_loopback_proxied and active_info.get('lan_access')) else '127.0.0.1'
 
     if harness_id == 'opencode':
         oc_port = PORT
-        if active_backend == 'mlx':
+        if is_loopback_proxied:
             ensure_litellm_proxy(f'http://127.0.0.1:{PORT}', PORT, params.alias, curr_api_key, upstream_model=upstream_model, bind_host=proxy_bind)
             oc_port = PORT + PROXY_PORT_OFFSET
         write_opencode_config(project, params.alias, oc_port, rag_context_file=rag_file, context_limit=params.context)
@@ -2486,7 +2588,7 @@ def run_parallel_sequence(req: SequenceRunRequest) -> Dict[str, Any]:
     slot_budget = int(active_info.get('parallel') or st.get('last_parallel', 1) or 1)
     concurrency = max(1, min(32, int(req.max_concurrency) if req.max_concurrency > 0 else slot_budget))
     alias = active_info.get('alias') or st.get('last_alias', 'llamacpp') or 'llamacpp'
-    request_model = (active_info.get('upstream_model') or alias) if active_info.get('backend') == 'mlx' else alias
+    request_model = (active_info.get('upstream_model') or alias) if active_info.get('backend') in ('mlx', 'unsloth') else alias
     default_temp = float(active_info.get('temp', st.get('last_temp', 0.2)))
     api_key = get_current_api_key()
 

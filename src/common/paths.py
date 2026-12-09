@@ -2,7 +2,7 @@
 """
 Cross-platform filesystem path resolver, hardware profile loader (`config/hardware.json`),
 and configuration database (`config/config.json`) for llmCode.
-Uniformly resolves storage, configuration, standard aliases (`llamacpp`, `koboldcpp`, `ollama`),
+Uniformly resolves storage, configuration, standard aliases (`llamacpp`, `unsloth`, `strata`, `basalt`, `mlx`),
 and binary locations across Windows, Linux, and macOS, with automatic path healing and
 hardware-driven default tuning.
 """
@@ -49,6 +49,8 @@ PIDS_DIR = CONFIG_DIR / 'pids'
 HARNESS_STATE_FILE = CONFIG_DIR / 'harness_state.json'
 DASH_TOKEN_FILE = CONFIG_DIR / 'dash_token'
 MCP_SECRETS_FILE = CONFIG_DIR / 'mcp_secrets.json'
+STRATA_RUNTIME_CONFIG = CONFIG_DIR / 'strata_runtime.json'
+BASALT_RUNTIME_CONFIG = CONFIG_DIR / 'basalt_runtime.json'
 
 # Legacy file pointers
 SETTINGS_FILE = CONFIG_FILE
@@ -56,8 +58,9 @@ DOWNLOADS_FILE = CONFIG_FILE
 
 STANDARD_ALIASES = {
     'llama.cpp': 'llamacpp',
-    'koboldcpp': 'koboldcpp',
-    'ollama': 'ollama',
+    'unsloth': 'unsloth',
+    'strata': 'strata',
+    'basalt': 'basalt',
     'mlx': 'mlx',
 }
 
@@ -118,7 +121,7 @@ def write_secret(path: Path, content: str) -> None:
 
 
 def get_standard_alias(backend: str) -> str:
-    """Returns the standard API model alias ('llamacpp', 'koboldcpp', 'ollama', or 'mlx') for a backend."""
+    """Returns the standard API model alias ('llamacpp', 'unsloth', 'strata', 'basalt', or 'mlx') for a backend."""
     return STANDARD_ALIASES.get(backend, 'llamacpp')
 
 
@@ -130,6 +133,68 @@ def is_apple_silicon() -> bool:
 def get_mlx_venv_dir() -> Path:
     """Returns the dedicated virtualenv directory for mlx-lm under bin/macos/mlx-venv."""
     return BIN_DIR / 'macos' / 'mlx-venv'
+
+
+def get_unsloth_venv_dir() -> Path:
+    """Returns the dedicated virtualenv directory for unsloth under bin/<platform>/unsloth-venv."""
+    return BIN_DIR / get_platform_name() / 'unsloth-venv'
+
+
+def get_strata_dir() -> Path:
+    """Returns the source checkout directory for strata under src/strata."""
+    return SRC_DIR / 'strata'
+
+
+def get_strata_server_script() -> Path:
+    """Returns the Strata OpenAI-compatible server entry script (src/strata/serve/server.py)."""
+    return get_strata_dir() / 'serve' / 'server.py'
+
+
+def get_basalt_dir() -> Path:
+    """Returns the source checkout directory for basalt under src/basalt."""
+    return SRC_DIR / 'basalt'
+
+
+def get_basalt_convert_script() -> Path:
+    """Returns the Basalt GGUF-to-.basalt conversion script (src/basalt/tools/convert/convert.py)."""
+    return get_basalt_dir() / 'tools' / 'convert' / 'convert.py'
+
+
+def is_unsloth_supported(hw: Optional[Dict[str, Any]] = None) -> bool:
+    """Returns True on Windows/Linux with NVIDIA CUDA, AMD ROCm, or Intel XPU GPU (False on macOS/CPU-only)."""
+    if sys.platform == 'darwin':
+        return False
+    profile = hw if hw is not None else load_hardware()
+    gpu = profile.get('gpu', {}) if isinstance(profile, dict) else {}
+    accel = str(gpu.get('acceleration', '')).lower()
+    if accel in ('cuda', 'rocm', 'xpu'):
+        return True
+    name = str(gpu.get('name', '')).lower()
+    return any(tok in name for tok in ('nvidia', 'geforce', 'rtx', 'quadro', 'tesla', 'radeon', 'arc '))
+
+
+def is_basalt_supported(hw: Optional[Dict[str, Any]] = None) -> bool:
+    """Returns True on Windows/Linux with an NVIDIA CUDA GPU for Basalt inference."""
+    if sys.platform == 'darwin':
+        return False
+    profile = hw if hw is not None else load_hardware()
+    gpu = profile.get('gpu', {}) if isinstance(profile, dict) else {}
+    accel = str(gpu.get('acceleration', '')).lower()
+    if accel == 'cuda':
+        return True
+    name = str(gpu.get('name', '')).lower()
+    return any(tok in name for tok in ('nvidia', 'geforce', 'rtx', 'quadro', 'tesla'))
+
+
+def is_basalt_ada_gpu(hw: Optional[Dict[str, Any]] = None) -> bool:
+    """Returns True when the detected NVIDIA GPU is Ada Lovelace (sm_89 / RTX 40xx / L4 / L40)."""
+    profile = hw if hw is not None else load_hardware()
+    gpu = profile.get('gpu', {}) if isinstance(profile, dict) else {}
+    cap = str(gpu.get('compute_cap', '')).strip()
+    if cap == '8.9':
+        return True
+    name = str(gpu.get('name', '')).lower()
+    return bool(re.search(r'(rtx\s*40\d{2}|rtx\s*[456]000\s*ada|ada\s*lovelace|\bl40s?\b|\bl4\b|sm_89)', name))
 
 
 def get_platform_name() -> str:
@@ -244,65 +309,80 @@ def _discover_llama_server() -> Path:
     return candidates[0]
 
 
-def _discover_koboldcpp() -> Path:
-    """Discovers koboldcpp script or compiled binary across src/ and bin/."""
-    env_bin = os.environ.get('KOBOLDCPP_BIN')
+def _discover_unsloth_python() -> Path:
+    """Discovers the Python interpreter inside the dedicated unsloth venv (bin/<plat>/unsloth-venv)."""
+    env_bin = os.environ.get('UNSLOTH_PYTHON_BIN')
     if env_bin:
         p = Path(env_bin).expanduser().resolve()
         if p.is_file():
             return p
 
-    exe = get_executable_name('koboldcpp')
-    plat = get_platform_name()
-    src_script = SRC_DIR / 'koboldcpp' / 'koboldcpp.py'
-    src_has_compiled_lib = False
-    if src_script.is_file():
-        for ext in ('*.so', '*.dll', '*.dylib'):
-            if list((SRC_DIR / 'koboldcpp').glob(f'koboldcpp_*{ext[1:]}')):
-                src_has_compiled_lib = True
-                break
-
-    candidates = []
-    if src_has_compiled_lib:
-        candidates.append(src_script)
-    candidates.extend([
-        BIN_DIR / plat / exe,
-        BIN_DIR / exe,
-        BIN_DIR / 'windows' / exe,
-        BIN_DIR / 'macos' / exe,
-        BIN_DIR / 'linux' / exe,
-        src_script,
-    ])
+    venv_dir = get_unsloth_venv_dir()
+    if os.name == 'nt':
+        candidates = [
+            venv_dir / 'Scripts' / 'python.exe',
+            venv_dir / 'Scripts' / 'python',
+        ]
+    else:
+        candidates = [
+            venv_dir / 'bin' / 'python3',
+            venv_dir / 'bin' / 'python',
+        ]
     for c in candidates:
         if c.is_file():
             return c.resolve()
-    return BIN_DIR / plat / exe
+    return candidates[0]
 
 
-def _discover_ollama() -> Path:
-    """Discovers ollama binary across src/ollama, bin/, and system PATH."""
-    env_bin = os.environ.get('OLLAMA_BIN')
+def _discover_strata_binary() -> Path:
+    """Discovers compiled strata binary across src/strata/build*, src/strata/bin, and bin/<plat>."""
+    env_bin = os.environ.get('STRATA_BIN')
     if env_bin:
         p = Path(env_bin).expanduser().resolve()
         if p.is_file():
             return p
 
-    exe = get_executable_name('ollama')
+    exe = get_executable_name('strata')
+    plat = get_platform_name()
+    strata_dir = get_strata_dir()
     candidates = [
-        SRC_DIR / 'ollama' / exe,
-        SRC_DIR / 'ollama' / 'build' / exe,
-        BIN_DIR / 'ollama_dist' / 'bin' / exe,
+        strata_dir / 'build' / 'bin' / exe,
+        strata_dir / 'build' / 'bin' / 'Release' / exe,
+        strata_dir / 'build' / exe,
+        strata_dir / 'build' / 'Release' / exe,
+        strata_dir / 'bin' / exe,
+        BIN_DIR / plat / exe,
         BIN_DIR / exe,
-        BIN_DIR / 'windows' / exe,
-        BIN_DIR / 'macos' / exe,
-        BIN_DIR / 'linux' / exe,
     ]
     for c in candidates:
         if c.is_file():
             return c.resolve()
-    found = shutil.which('ollama')
-    if found:
-        return Path(found).resolve()
+    return candidates[0]
+
+
+def _discover_basalt_binary() -> Path:
+    """Discovers compiled basalt binary across src/basalt/build*, src/basalt/bin, and bin/<plat>."""
+    env_bin = os.environ.get('BASALT_BIN')
+    if env_bin:
+        p = Path(env_bin).expanduser().resolve()
+        if p.is_file():
+            return p
+
+    exe = get_executable_name('basalt')
+    plat = get_platform_name()
+    basalt_dir = get_basalt_dir()
+    candidates = [
+        basalt_dir / 'build' / 'bin' / exe,
+        basalt_dir / 'build' / 'bin' / 'Release' / exe,
+        basalt_dir / 'build' / exe,
+        basalt_dir / 'build' / 'Release' / exe,
+        basalt_dir / 'bin' / exe,
+        BIN_DIR / plat / exe,
+        BIN_DIR / exe,
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c.resolve()
     return candidates[0]
 
 
@@ -427,11 +507,21 @@ def discover_agents() -> Dict[str, Any]:
     return out
 
 
+def _coerce_legacy_settings(settings: Dict[str, Any]) -> None:
+    """Silently migrates removed legacy backends ('koboldcpp', 'ollama') to 'llama.cpp'."""
+    if settings.get('last_backend') in ('koboldcpp', 'ollama'):
+        settings['last_backend'] = 'llama.cpp'
+        if settings.get('last_alias') in ('koboldcpp', 'ollama', ''):
+            settings['last_alias'] = 'llamacpp'
+
+
 def _default_config() -> Dict[str, Any]:
     """Returns default schema for config/config.json, tuned by config/hardware.json if present."""
     llama_bin = _discover_llama_server()
-    kobold_bin = _discover_koboldcpp()
-    ollama_bin = _discover_ollama()
+    unsloth_py = _discover_unsloth_python()
+    strata_bin = _discover_strata_binary()
+    strata_srv = get_strata_server_script()
+    basalt_bin = _discover_basalt_binary()
     mlx_py = _discover_mlx_python()
     hw = load_hardware()
     rt = hw.get('runtime_defaults', {})
@@ -452,10 +542,13 @@ def _default_config() -> Dict[str, Any]:
         'binaries': {
             'llama_cpp': str(llama_bin),
             'llama_cpp_exists': llama_bin.is_file(),
-            'koboldcpp': str(kobold_bin),
-            'koboldcpp_exists': kobold_bin.is_file(),
-            'ollama': str(ollama_bin),
-            'ollama_exists': ollama_bin.is_file(),
+            'unsloth_python': str(unsloth_py),
+            'unsloth_exists': unsloth_py.is_file(),
+            'strata': str(strata_bin),
+            'strata_server': str(strata_srv),
+            'strata_exists': strata_srv.is_file() and strata_bin.is_file(),
+            'basalt': str(basalt_bin),
+            'basalt_exists': basalt_bin.is_file(),
             'mlx_python': str(mlx_py),
             'mlx_exists': mlx_py.is_file(),
         },
@@ -489,6 +582,11 @@ def _default_config() -> Dict[str, Any]:
             'last_mlx_max_tokens': 4096,
             'last_mlx_draft_model': '',
             'last_mlx_trust_remote_code': False,
+            'last_unsloth_load_in_4bit': True,
+            'last_unsloth_dtype': 'auto',
+            'last_unsloth_max_tokens': 4096,
+            'last_unsloth_trust_remote_code': False,
+            'last_basalt_ple_io': 'auto',
             'last_project_dir': str(REPO_ROOT),
             'last_edit_format': 'diff',
         },
@@ -510,6 +608,7 @@ def load_config() -> Dict[str, Any]:
                     for k, v in raw.items():
                         if k not in base:
                             base[k] = v
+                    _coerce_legacy_settings(base['settings'])
                     return base
             except Exception:
                 pass
@@ -564,17 +663,22 @@ def sync_config(apply_hardware_defaults: bool = False) -> Dict[str, Any]:
             return disc
 
         llama_bin = _resolve_or_discover(cfg['binaries'].get('llama_cpp', ''), _discover_llama_server)
-        kobold_bin = _resolve_or_discover(cfg['binaries'].get('koboldcpp', ''), _discover_koboldcpp)
-        ollama_bin = _resolve_or_discover(cfg['binaries'].get('ollama', ''), _discover_ollama)
+        unsloth_py = _resolve_or_discover(cfg['binaries'].get('unsloth_python', ''), _discover_unsloth_python)
+        strata_bin = _resolve_or_discover(cfg['binaries'].get('strata', ''), _discover_strata_binary)
+        strata_srv = get_strata_server_script()
+        basalt_bin = _resolve_or_discover(cfg['binaries'].get('basalt', ''), _discover_basalt_binary)
         mlx_py = _resolve_or_discover(cfg['binaries'].get('mlx_python', ''), _discover_mlx_python)
 
         cfg['binaries'] = {
             'llama_cpp': str(llama_bin),
             'llama_cpp_exists': llama_bin.is_file(),
-            'koboldcpp': str(kobold_bin),
-            'koboldcpp_exists': kobold_bin.is_file(),
-            'ollama': str(ollama_bin),
-            'ollama_exists': ollama_bin.is_file(),
+            'unsloth_python': str(unsloth_py),
+            'unsloth_exists': unsloth_py.is_file(),
+            'strata': str(strata_bin),
+            'strata_server': str(strata_srv),
+            'strata_exists': strata_srv.is_file() and strata_bin.is_file(),
+            'basalt': str(basalt_bin),
+            'basalt_exists': basalt_bin.is_file(),
             'mlx_python': str(mlx_py),
             'mlx_exists': mlx_py.is_file(),
         }
@@ -595,7 +699,9 @@ def sync_config(apply_hardware_defaults: bool = False) -> Dict[str, Any]:
             cfg['settings']['last_flash_attn'] = str(rt.get('flash_attn', cfg['settings'].get('last_flash_attn', 'on')))
             cfg['settings']['last_kv_cache'] = str(rt.get('kv_cache', cfg['settings'].get('last_kv_cache', 'q8_0')))
 
-        # Normalize alias to standard alias ('llamacpp', 'koboldcpp', 'ollama') if legacy default 'local-qwen'
+        _coerce_legacy_settings(cfg['settings'])
+
+        # Normalize alias to standard alias ('llamacpp', 'unsloth', 'strata', 'basalt', 'mlx') if legacy default 'local-qwen'
         backend = cfg['settings'].get('last_backend', 'llama.cpp')
         cur_alias = cfg['settings'].get('last_alias', '')
         if not cur_alias or cur_alias == 'local-qwen':
@@ -649,22 +755,31 @@ def get_llama_server_binary() -> Path:
     return _discover_llama_server()
 
 
-def get_koboldcpp_binary() -> Path:
-    """Resolves koboldcpp script or executable via config database."""
+def get_unsloth_python() -> Path:
+    """Resolves Python interpreter inside bin/<platform>/unsloth-venv via config database."""
     cfg = load_config()
-    stored = cfg.get('binaries', {}).get('koboldcpp', '')
+    stored = cfg.get('binaries', {}).get('unsloth_python', '')
     if stored and Path(stored).is_file():
         return Path(stored).resolve()
-    return _discover_koboldcpp()
+    return _discover_unsloth_python()
 
 
-def get_ollama_binary() -> Path:
-    """Resolves ollama executable via config database."""
+def get_strata_binary() -> Path:
+    """Resolves compiled strata executable via config database."""
     cfg = load_config()
-    stored = cfg.get('binaries', {}).get('ollama', '')
+    stored = cfg.get('binaries', {}).get('strata', '')
     if stored and Path(stored).is_file():
         return Path(stored).resolve()
-    return _discover_ollama()
+    return _discover_strata_binary()
+
+
+def get_basalt_binary() -> Path:
+    """Resolves compiled basalt executable via config database."""
+    cfg = load_config()
+    stored = cfg.get('binaries', {}).get('basalt', '')
+    if stored and Path(stored).is_file():
+        return Path(stored).resolve()
+    return _discover_basalt_binary()
 
 
 def get_mlx_python() -> Path:
