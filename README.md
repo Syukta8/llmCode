@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Unified local LLM server and coding station supporting **Windows**, **Linux**, and **macOS** (Python 3.10–3.13).
-Scans your hardware & packages into `config/hardware.json`, auto-tunes `llama.cpp`, `KoboldCpp`, `Ollama`, and Apple Silicon `MLX` (`mlx-lm`), installs **OpenCode**, **Claude Code**, and **Codex** inside the `llm-dash` virtual environment, and configures **VS Code Continue** with standard aliases (`llamacpp`, `koboldcpp`, `ollama`, `mlx`).
+Scans your hardware & packages into `config/hardware.json`, auto-tunes `llama.cpp`, `Unsloth` (`FastLanguageModel` source install), `Strata` (source build for GGUF MoE), `Basalt` (source build for `.basalt` packs on NVIDIA CUDA), and Apple Silicon `MLX` (`mlx-lm`), installs **OpenCode**, **Claude Code**, and **Codex** inside the `llm-dash` virtual environment, and configures **VS Code Continue** with standard aliases (`llamacpp`, `unsloth`, `strata`, `basalt`, `mlx`).
 
 <p align="center">
   <img src="assets/demo.gif" alt="llmCode Demo" width="100%" />

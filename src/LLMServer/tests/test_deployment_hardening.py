@@ -68,6 +68,10 @@ class TestDeploymentHardening(unittest.TestCase):
             ('src.LLMServer.app.DASH_TOKEN_FILE', cfg / 'dash_token'),
             ('src.LLMServer.app.LOG_FILE', logs_dir / 'llama-server.log'),
             ('src.LLMServer.app.HOME', fake_home),
+            ('src.common.paths.STRATA_RUNTIME_CONFIG', cfg / 'strata_runtime.json'),
+            ('src.common.paths.BASALT_RUNTIME_CONFIG', cfg / 'basalt_runtime.json'),
+            ('src.LLMServer.app.STRATA_RUNTIME_CONFIG', cfg / 'strata_runtime.json'),
+            ('src.LLMServer.app.BASALT_RUNTIME_CONFIG', cfg / 'basalt_runtime.json'),
         ):
             self._stack.enter_context(patch(target, path))
 
@@ -188,8 +192,8 @@ class TestDeploymentHardening(unittest.TestCase):
         with self.assertRaises(ValueError):
             setup_binaries._safe_extract_zip(zip_path, dest)
 
-    def test_hf_download_filename_confinement_and_ollama_arg_isolation(self):
-        """P1-22: HF GGUF downloads accept only clean relative paths. P1-19: ollama never receives llama.cpp args."""
+    def test_hf_download_filename_confinement_and_strata_runtime_isolation(self):
+        """P1-22: HF GGUF downloads accept only clean relative paths; strata writes atomic runtime config + STRATA_API_KEY env."""
         client = TestClient(server_app.app)
 
         # Traversal / absolute / backslash / drive-letter filenames are rejected before any worker starts.
@@ -197,43 +201,153 @@ class TestDeploymentHardening(unittest.TestCase):
             r = client.post('/api/hf/download', json={'repo': 'org/repo', 'filename': bad})
             self.assertEqual(r.status_code, 400)
 
-        # ollama branch: quoted FROM path, no forwarded custom flags, deferred registration thread.
         gguf_dir = self.root / 'models'
         gguf_dir.mkdir(exist_ok=True)
-        store_dir = self.root / 'store'
-        store_dir.mkdir(exist_ok=True)  # production STORE (config/) always exists; keep Modelfile writes local.
         model_path = (gguf_dir / 'demo.gguf').resolve()
         model_path.write_bytes(b'GGUF')
-        fake_ollama = self.root / 'ollama.exe'
-        fake_ollama.write_bytes(b'MZ')
+        fake_strata_bin = self.root / 'strata.exe'
+        fake_strata_bin.write_bytes(b'MZ')
+        fake_strata_srv = self.root / 'server.py'
+        fake_strata_srv.write_text('# strata server\n', encoding='utf-8')
+        strata_cfg = self.root / 'config' / 'strata_runtime.json'
 
-        params = server_app.Deploy(path=str(model_path), backend='ollama', custom_flags='--cache-reuse 256 --host 0.0.0.0')
+        params = server_app.Deploy(
+            path=str(model_path),
+            backend='strata',
+            custom_flags='--host 0.0.0.0 --api-key secret --tier-ratio 0.5',
+        )
         fake_proc = MagicMock()
         fake_proc.pid = 42431
         fake_proc.poll.return_value = None
-        with patch.object(server_app, 'get_ollama_binary', return_value=fake_ollama), \
+        captured = {}
+
+        def fake_popen(args, **kwargs):
+            captured['env'] = kwargs.get('env', {})
+            return fake_proc
+
+        with patch.object(server_app, 'get_strata_binary', return_value=fake_strata_bin), \
+             patch.object(server_app, 'get_strata_server_script', return_value=fake_strata_srv), \
              patch.object(server_app, 'get_gguf_metadata', return_value={}), \
-             patch.object(server_app, 'STORE', self.root / 'store'), \
-             patch.object(server_app, 'LOG_FILE', self.root / 'engine.log'), \
-             patch.object(server_app, '_register_ollama_model') as reg_mock, \
-             patch('src.common.process.PIDS_DIR', self.root / 'pids_ollama'), \
-             patch('src.common.process.PID_FILE', self.root / 'llmserver.pid'), \
-             patch.object(server_app.subprocess, 'Popen', return_value=fake_proc), \
+             patch.object(server_app.subprocess, 'Popen', side_effect=fake_popen), \
              patch.object(server_app.time, 'sleep', return_value=None):
             try:
-                args = server_app.launch_backend_process('ollama', model_path, params)
+                args = server_app.launch_backend_process('strata', model_path, params)
             finally:
                 if server_app.log_handle is not None:
                     server_app.log_handle.close()
                     server_app.log_handle = None
                 server_app.proc = None
 
-        modelfile_text = (self.root / 'store' / 'Modelfile').read_text(encoding='utf-8')
-        self.assertIn(f'FROM "{model_path.as_posix()}"', modelfile_text)
-        # `ollama serve` gets NO custom flags, and registration is deferred to the background thread.
-        self.assertEqual(args[:2], [str(fake_ollama), 'serve'])
-        self.assertNotIn('--cache-reuse', args)
-        reg_mock.assert_called_once()
+        self.assertTrue(strata_cfg.is_file())
+        rt = json.loads(strata_cfg.read_text(encoding='utf-8'))
+        self.assertEqual(rt['model'], str(model_path))
+        self.assertIn('--tier-ratio', rt['extra_args'])
+        self.assertNotIn('--api-key', rt['extra_args'])
+        self.assertNotIn('--host', rt['extra_args'])
+        self.assertIn('--engine', args)
+        self.assertIn('strata', args)
+        self.assertNotIn('--api-key', args)
+        self.assertTrue(bool(captured['env'].get('STRATA_API_KEY')))
+
+    def test_unsloth_launch_loopback_env_key_and_trust_remote_code_gate(self):
+        """Unsloth binds loopback-only, passes LLMCODE_ENGINE_KEY via env, and gates trust_remote_code on loopback."""
+        fake_py = self.root / 'unsloth_python.exe'
+        fake_py.write_bytes(b'MZ')
+        params = server_app.Deploy(
+            path='unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit',
+            backend='unsloth',
+            unsloth_load_in_4bit=True,
+            unsloth_dtype='bfloat16',
+            unsloth_trust_remote_code=True,
+        )
+        with patch.object(server_app, 'is_unsloth_supported', return_value=True), \
+             patch.object(server_app, 'get_unsloth_python', return_value=fake_py), \
+             patch.object(server_app, '_is_loopback_bind', return_value=False):
+            with self.assertRaises(server_app.HTTPException) as ctx:
+                server_app.launch_backend_process('unsloth', 'unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit', params)
+            self.assertEqual(ctx.exception.status_code, 403)
+
+        fake_proc = MagicMock()
+        fake_proc.pid = 42432
+        fake_proc.poll.return_value = None
+        captured = {}
+
+        def fake_popen(args, **kwargs):
+            captured['env'] = kwargs.get('env', {})
+            return fake_proc
+
+        with patch.object(server_app, 'is_unsloth_supported', return_value=True), \
+             patch.object(server_app, 'get_unsloth_python', return_value=fake_py), \
+             patch.object(server_app, '_is_loopback_bind', return_value=True), \
+             patch.object(server_app.subprocess, 'Popen', side_effect=fake_popen), \
+             patch.object(server_app.time, 'sleep', return_value=None):
+            try:
+                args = server_app.launch_backend_process('unsloth', 'unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit', params)
+            finally:
+                if server_app.log_handle is not None:
+                    server_app.log_handle.close()
+                    server_app.log_handle = None
+                server_app.proc = None
+
+        self.assertIn('--host', args)
+        self.assertEqual(args[args.index('--host') + 1], '127.0.0.1')
+        self.assertIn('--load-in-4bit', args)
+        self.assertIn('--trust-remote-code', args)
+        self.assertNotIn('--api-key', args)
+        self.assertTrue(bool(captured['env'].get('LLMCODE_ENGINE_KEY')))
+
+    def test_basalt_launch_loopback_config_and_ada_selection(self):
+        """Basalt validates .basalt packs, binds loopback without --api-key in argv, and detects Ada GPUs."""
+        from src.common.paths import is_basalt_ada_gpu
+
+        self.assertTrue(is_basalt_ada_gpu({'gpu': {'name': 'NVIDIA GeForce RTX 4090', 'compute_cap': '8.9'}}))
+        self.assertFalse(is_basalt_ada_gpu({'gpu': {'name': 'NVIDIA GeForce RTX 5090', 'compute_cap': '12.0'}}))
+
+        models_dir = self.root / 'models'
+        models_dir.mkdir(exist_ok=True)
+        pack = (models_dir / 'demo.basalt').resolve()
+        pack.mkdir()
+        fake_basalt = self.root / 'basalt.exe'
+        fake_basalt.write_bytes(b'MZ')
+        fake_proc = MagicMock()
+        fake_proc.pid = 42433
+        fake_proc.poll.return_value = None
+
+        params = server_app.Deploy(path=str(pack), backend='basalt', basalt_ple_io='ram', lan_access=True)
+        with patch.object(server_app, 'MODEL_DIR', models_dir), \
+             patch.object(server_app, 'is_basalt_supported', return_value=True), \
+             patch.object(server_app, 'get_basalt_binary', return_value=fake_basalt), \
+             patch.object(server_app.subprocess, 'Popen', return_value=fake_proc), \
+             patch.object(server_app.time, 'sleep', return_value=None):
+            validated = server_app.safe_model_path(str(pack), backend='basalt')
+            self.assertEqual(validated, pack)
+            try:
+                args = server_app.launch_backend_process('basalt', pack, params)
+            finally:
+                if server_app.log_handle is not None:
+                    server_app.log_handle.close()
+                    server_app.log_handle = None
+                server_app.proc = None
+
+        self.assertEqual(args[0], str(fake_basalt))
+        self.assertEqual(args[1], 'serve')
+        self.assertEqual(args[args.index('--host') + 1], '127.0.0.1')
+        self.assertIn('--ple-io', args)
+        self.assertNotIn('--api-key', args)
+        self.assertTrue((self.root / 'config' / 'basalt_runtime.json').is_file())
+
+    def test_legacy_koboldcpp_ollama_coercion(self):
+        """Legacy config.json values koboldcpp/ollama coerce silently to llama.cpp/llamacpp."""
+        from src.common import paths as paths_mod
+
+        cfg_file = self.root / 'config' / 'config.json'
+        for old_be in ('koboldcpp', 'ollama'):
+            cfg_file.write_text(json.dumps({
+                'settings': {'last_backend': old_be, 'last_alias': old_be}
+            }), encoding='utf-8')
+            loaded = paths_mod.load_config()
+            self.assertEqual(loaded['settings']['last_backend'], 'llama.cpp')
+            self.assertEqual(loaded['settings']['last_alias'], 'llamacpp')
 
     def test_deploy_direct_merge_preserves_user_keys_and_reverts_exactly(self):
         """C3 deploy merge into the REAL global configs + C2 first-touch conditional revert."""
@@ -339,6 +453,9 @@ class TestDeploymentHardening(unittest.TestCase):
     def _seed_fake_repo(self, name: str) -> Path:
         repo = self.root / name
         (repo / 'src' / 'LLMServer' / '.venv').mkdir(parents=True)
+        for eng_dir in ('unsloth', 'strata', 'basalt', 'koboldcpp', 'ollama'):
+            (repo / 'src' / eng_dir).mkdir(parents=True)
+        (repo / 'bin' / 'linux' / 'unsloth-venv').mkdir(parents=True)
         (repo / 'config').mkdir(parents=True)
         (repo / 'config' / 'config.json').write_text('{}', encoding='utf-8')
         (repo / 'logs').mkdir(parents=True)
@@ -357,6 +474,9 @@ class TestDeploymentHardening(unittest.TestCase):
              patch.object(setup_binaries, '_prompt_choice', return_value='1'):
             self.assertTrue(setup_binaries.uninstall_all(repo_root=repo1))
         self.assertFalse((repo1 / 'src' / 'LLMServer' / '.venv').exists())
+        for eng_dir in ('unsloth', 'strata', 'basalt', 'koboldcpp', 'ollama'):
+            self.assertFalse((repo1 / 'src' / eng_dir).exists())
+        self.assertFalse((repo1 / 'bin' / 'linux' / 'unsloth-venv').exists())
         self.assertFalse((repo1 / 'config' / 'config.json').exists())
         self.assertTrue((repo1 / 'bin' / 'llmCode.svg').is_file())
         self.assertTrue((repo1 / 'models' / 'demo.gguf').is_file())
