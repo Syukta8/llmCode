@@ -146,8 +146,12 @@ def get_strata_dir() -> Path:
 
 
 def get_strata_server_script() -> Path:
-    """Returns the Strata OpenAI-compatible server entry script (src/strata/serve/server.py)."""
-    return get_strata_dir() / 'serve' / 'server.py'
+    """Returns the Strata OpenAI-compatible server entry script (src/strata/terminal/serve/server.py)."""
+    terminal_srv = get_strata_dir() / 'terminal' / 'serve' / 'server.py'
+    if terminal_srv.is_file():
+        return terminal_srv
+    legacy_srv = get_strata_dir() / 'serve' / 'server.py'
+    return legacy_srv if legacy_srv.is_file() else terminal_srv
 
 
 def get_basalt_dir() -> Path:
@@ -350,6 +354,9 @@ def _discover_strata_binary() -> Path:
         strata_dir / 'build' / 'bin' / 'Release' / exe,
         strata_dir / 'build' / exe,
         strata_dir / 'build' / 'Release' / exe,
+        strata_dir / 'engine' / 'build' / 'bin' / exe,
+        strata_dir / 'engine' / 'build' / 'bin' / 'Release' / exe,
+        strata_dir / 'terminal' / 'bin' / exe,
         strata_dir / 'bin' / exe,
         BIN_DIR / plat / exe,
         BIN_DIR / exe,

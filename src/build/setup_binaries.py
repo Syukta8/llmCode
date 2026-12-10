@@ -1387,7 +1387,7 @@ def install_unsloth_source(hw: Dict[str, Any], upgrade: bool = False) -> bool:
 # Engine 3: Strata (Source build in src/strata via native setup script)
 # ==============================================================================
 def build_strata_source(hw: Dict[str, Any], upgrade: bool = False) -> bool:
-    """Clones/updates Niko1221/Strata into src/strata and builds via native build script."""
+    """Clones/updates Niko1221/Strata into src/strata and compiles only the C++ engine via CMake (no model download)."""
     src_dir = get_strata_dir()
     plat = get_platform_name()
     accel = str(hw.get('gpu', {}).get('acceleration', '')).lower()
@@ -1399,15 +1399,54 @@ def build_strata_source(hw: Dict[str, Any], upgrade: bool = False) -> bool:
             print(f"Updating Strata in {src_dir} ...")
             subprocess.run(['git', '-C', str(src_dir), 'pull', '--ff-only'], check=True)
 
-        if plat == 'windows':
-            cmd = ['cmd.exe', '/c', 'START-HERE.bat', '--build', '--no-start']
+        engine_dir = src_dir / 'engine'
+        if plat == 'macos' and (engine_dir / 'metal' / 'CMakeLists.txt').is_file():
+            cmake_src = engine_dir / 'metal'
+        elif (engine_dir / 'CMakeLists.txt').is_file():
+            cmake_src = engine_dir
         else:
-            cmd = ['bash', './setup.sh', '--build', '--no-start']
-            if accel == 'rocm':
-                cmd.extend(['--backend', 'hip'])
+            cmake_src = src_dir
 
-        print(f"Building Strata from source in {src_dir} ...")
-        subprocess.run(cmd, cwd=str(src_dir), check=True)
+        build_dir = src_dir / 'build'
+        cmake_args = [
+            'cmake', '-S', str(cmake_src), '-B', str(build_dir),
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DSTRATA_BUILD_TESTS=OFF',
+        ]
+        if shutil.which('ninja'):
+            cmake_args.extend(['-G', 'Ninja'])
+
+        env = dict(os.environ)
+        nvcc_bin = _find_nvcc()
+        if accel == 'cuda' and nvcc_bin:
+            env['PATH'] = str(Path(nvcc_bin).parent) + os.pathsep + env.get('PATH', '')
+            cmake_args.extend([
+                '-DSTRATA_ENABLE_CUDA=ON',
+                '-DSTRATA_ENABLE_HIP=OFF',
+                f'-DCMAKE_CUDA_COMPILER={nvcc_bin}',
+            ])
+        elif accel == 'rocm':
+            cmake_args.extend(['-DSTRATA_ENABLE_HIP=ON', '-DSTRATA_ENABLE_CUDA=OFF'])
+        else:
+            cmake_args.extend(['-DSTRATA_ENABLE_CUDA=OFF', '-DSTRATA_ENABLE_HIP=OFF'])
+
+        jobs = str(hw.get('build_config', {}).get('parallel_jobs', 4))
+        build_cmd = ['cmake', '--build', str(build_dir), '--config', 'Release', '--target', 'strata', '-j', jobs]
+
+        print(f"Building Strata C++ engine via CMake ({cmake_src} -> {build_dir}, zero model download) ...")
+        if plat == 'windows':
+            msvc = find_windows_msvc(prefer_cuda_compat=(accel == 'cuda'))
+            if msvc and msvc != 'PATH':
+                cfg_line = f'call "{msvc}" && ' + ' '.join(f'"{a}"' if ' ' in a else a for a in cmake_args)
+                bld_line = f'call "{msvc}" && ' + ' '.join(f'"{a}"' if ' ' in a else a for a in build_cmd)
+                subprocess.run(cfg_line, shell=True, check=True, env=env)
+                subprocess.run(bld_line, shell=True, check=True, env=env)
+            else:
+                subprocess.run(cmake_args, check=True, env=env)
+                subprocess.run(build_cmd, check=True, env=env)
+        else:
+            subprocess.run(cmake_args, check=True, env=env)
+            subprocess.run(build_cmd, check=True, env=env)
 
         srv_script = get_strata_server_script()
         strata_bin = get_strata_binary()
