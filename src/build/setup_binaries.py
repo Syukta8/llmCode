@@ -1344,10 +1344,10 @@ def install_unsloth_source(hw: Dict[str, Any], upgrade: bool = False) -> bool:
             base_py = getattr(sys, '_base_executable', None) or sys.executable
             subprocess.run([base_py, '-m', 'venv', str(venv_dir)], check=True)
 
-        subprocess.run([str(venv_py), '-m', 'pip', 'install', '--upgrade', 'pip'], check=True)
+        subprocess.run([str(venv_py), '-m', 'pip', 'install', '--timeout', '60', '--upgrade', 'pip'], check=True)
 
         torch_idx = _torch_index_url_for_hw(hw)
-        torch_cmd = [str(venv_py), '-m', 'pip', 'install']
+        torch_cmd = [str(venv_py), '-m', 'pip', 'install', '--timeout', '60']
         if upgrade:
             torch_cmd.append('--upgrade')
         torch_cmd.append('torch')
@@ -1357,17 +1357,23 @@ def install_unsloth_source(hw: Dict[str, Any], upgrade: bool = False) -> bool:
         subprocess.run(torch_cmd, check=True)
 
         subprocess.run(
-            [str(venv_py), '-m', 'pip', 'install', 'fastapi>=0.115.0', 'uvicorn[standard]>=0.30.0'],
+            [str(venv_py), '-m', 'pip', 'install', '--timeout', '60', 'fastapi>=0.115.0', 'uvicorn[standard]>=0.30.0'],
             check=True,
         )
 
-        print(f"Installing editable unsloth from {src_dir} ...")
+        extra = 'windows' if get_platform_name() == 'windows' else 'huggingface'
+        editable_spec = f'{src_dir}[{extra}]'
+        extra_idx_flags = ['--extra-index-url', torch_idx] if torch_idx else []
+        print(f"Installing editable unsloth[{extra}] from {src_dir} ...")
         res = subprocess.run(
-            [str(venv_py), '-m', 'pip', 'install', '--no-build-isolation', '-e', str(src_dir)],
+            [str(venv_py), '-m', 'pip', 'install', '--timeout', '60', '--no-build-isolation', *extra_idx_flags, '-e', editable_spec],
             check=False,
         )
         if res.returncode != 0:
-            subprocess.run([str(venv_py), '-m', 'pip', 'install', '-e', str(src_dir)], check=True)
+            subprocess.run(
+                [str(venv_py), '-m', 'pip', 'install', '--timeout', '60', *extra_idx_flags, '-e', editable_spec],
+                check=True,
+            )
 
         subprocess.run([str(venv_py), '-c', 'import unsloth, fastapi'], check=True, capture_output=True)
         print(f"Unsloth ready at {venv_py}")
