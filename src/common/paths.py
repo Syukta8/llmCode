@@ -177,24 +177,34 @@ def is_unsloth_supported(hw: Optional[Dict[str, Any]] = None) -> bool:
     return any(tok in name for tok in ('nvidia', 'geforce', 'rtx', 'quadro', 'tesla', 'radeon', 'arc '))
 
 
+# Basalt kernels target Ampere/Ada/Hopper/Blackwell only; older archs fail to compile or run.
+BASALT_SUPPORTED_COMPUTE_CAPS: Tuple[str, ...] = ('8.0', '8.6', '8.9', '9.0', '12.0')
+
+
+def _gpu_compute_cap(gpu: Dict[str, Any]) -> str:
+    """Reads compute capability from the profile, tolerating the legacy 'compute_cap' key."""
+    return str(gpu.get('compute_capability') or gpu.get('compute_cap') or '').strip()
+
+
 def is_basalt_supported(hw: Optional[Dict[str, Any]] = None) -> bool:
-    """Returns True on Windows/Linux with an NVIDIA CUDA GPU for Basalt inference."""
+    """Returns True on Windows/Linux with a CUDA GPU whose compute capability is in the Basalt allowlist.
+
+    Unknown compute capability is rejected: name matching cannot reliably infer the arch.
+    """
     if sys.platform == 'darwin':
         return False
     profile = hw if hw is not None else load_hardware()
     gpu = profile.get('gpu', {}) if isinstance(profile, dict) else {}
-    accel = str(gpu.get('acceleration', '')).lower()
-    if accel == 'cuda':
-        return True
-    name = str(gpu.get('name', '')).lower()
-    return any(tok in name for tok in ('nvidia', 'geforce', 'rtx', 'quadro', 'tesla'))
+    if str(gpu.get('acceleration', '')).lower() != 'cuda':
+        return False
+    return _gpu_compute_cap(gpu) in BASALT_SUPPORTED_COMPUTE_CAPS
 
 
 def is_basalt_ada_gpu(hw: Optional[Dict[str, Any]] = None) -> bool:
     """Returns True when the detected NVIDIA GPU is Ada Lovelace (sm_89 / RTX 40xx / L4 / L40)."""
     profile = hw if hw is not None else load_hardware()
     gpu = profile.get('gpu', {}) if isinstance(profile, dict) else {}
-    cap = str(gpu.get('compute_cap', '')).strip()
+    cap = _gpu_compute_cap(gpu)
     if cap == '8.9':
         return True
     name = str(gpu.get('name', '')).lower()

@@ -302,6 +302,22 @@ class TestDeploymentHardening(unittest.TestCase):
 
         self.assertTrue(is_basalt_ada_gpu({'gpu': {'name': 'NVIDIA GeForce RTX 4090', 'compute_cap': '8.9'}}))
         self.assertFalse(is_basalt_ada_gpu({'gpu': {'name': 'NVIDIA GeForce RTX 5090', 'compute_cap': '12.0'}}))
+        self.assertTrue(is_basalt_ada_gpu({'gpu': {'name': 'NVIDIA GPU', 'compute_capability': '8.9'}}))
+
+    def test_basalt_supported_compute_cap_allowlist(self):
+        """Basalt support requires CUDA acceleration and an allowlisted compute capability."""
+        from src.common.paths import is_basalt_supported
+
+        def hw(cc: str, accel: str = 'cuda') -> dict:
+            return {'gpu': {'name': 'NVIDIA GeForce RTX', 'acceleration': accel, 'compute_capability': cc}}
+
+        with patch('src.common.paths.sys.platform', 'win32'):
+            for cc in ('8.0', '8.6', '8.9', '9.0', '12.0'):
+                self.assertTrue(is_basalt_supported(hw(cc)), cc)
+            for cc in ('6.1', '7.5', '8.7', '10.0', ''):
+                self.assertFalse(is_basalt_supported(hw(cc)), cc)
+            self.assertFalse(is_basalt_supported(hw('8.9', accel='rocm')))
+            self.assertFalse(is_basalt_supported({'gpu': {'name': 'NVIDIA GeForce RTX 4090'}}))
 
         models_dir = self.root / 'models'
         models_dir.mkdir(exist_ok=True)

@@ -48,6 +48,7 @@ from src.common.paths import (
     is_apple_silicon,
     is_basalt_ada_gpu,
     is_basalt_supported,
+    BASALT_SUPPORTED_COMPUTE_CAPS,
     is_unsloth_supported,
     load_hardware,
     parse_version_tuple,
@@ -1466,7 +1467,8 @@ def build_strata_source(hw: Dict[str, Any], upgrade: bool = False) -> bool:
 def build_basalt_source(hw: Dict[str, Any], upgrade: bool = False) -> bool:
     """Clones/updates Basalt (Basalt-Ada on sm_89 or jesdga95/basalt otherwise) and builds via CMake."""
     if not is_basalt_supported(hw):
-        print("Skipping basalt: requires NVIDIA CUDA GPU (Windows/Linux).")
+        print("Skipping basalt: requires NVIDIA CUDA GPU with compute capability "
+              f"{', '.join(BASALT_SUPPORTED_COMPUTE_CAPS)} (Windows/Linux).")
         return False
 
     src_dir = get_basalt_dir()
@@ -1494,6 +1496,10 @@ def build_basalt_source(hw: Dict[str, Any], upgrade: bool = False) -> bool:
             cmake_args.extend(['-G', 'Ninja'])
         if nvcc_bin:
             cmake_args.append(f'-DCMAKE_CUDA_COMPILER={nvcc_bin}')
+        # Build only the detected arch: cuts compile time and avoids archs Basalt does not support.
+        cuda_arch = str(hw.get('gpu', {}).get('cuda_arch', '')).strip()
+        if cuda_arch:
+            cmake_args.append(f'-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}')
 
         jobs = str(hw.get('build_config', {}).get('parallel_jobs', 4))
         build_cmd = ['cmake', '--build', str(build_dir), '--config', 'Release', '-j', jobs]
