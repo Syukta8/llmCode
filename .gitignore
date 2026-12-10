@@ -43,3 +43,5 @@ MISTAKES.md
 opencode.json
 sqlite_mcp_server.db
 
+
+unsloth_compiled_cache/
