@@ -34,10 +34,12 @@ from src.common.paths import (
     MODEL_DIR,
     PID_FILE,
     discover_agents,
+    apply_blackwell_long_context_guards,
     build_binary_env,
     get_llama_server_binary,
     get_mlx_python,
     is_apple_silicon,
+    is_blackwell_gpu,
     sync_config,
     write_secret,
 )
@@ -650,9 +652,12 @@ def cmd_serve(args):
     parallel_slots = max(1, int(getattr(args, 'parallel', 1) or 1))
     effective_ctx = int(args.context) * parallel_slots
     threads_batch = int(getattr(args, 'threads_batch', args.threads) or args.threads)
+    effective_batch, bw_warnings = apply_blackwell_long_context_guards(effective_ctx, args.batch)
+    for w in bw_warnings:
+        print(f"[WARN] {w}")
 
     print(f"Serving model: {model_file.name}")
-    print(f"Offloading {args.layers} GPU layers | Per-slot Context: {args.context} (Total KV: {effective_ctx} across {parallel_slots} slot(s)) | Batch: {args.batch} | Port: {args.port}")
+    print(f"Offloading {args.layers} GPU layers | Per-slot Context: {args.context} (Total KV: {effective_ctx} across {parallel_slots} slot(s)) | Batch: {effective_batch} | Port: {args.port}")
 
     cmd = [
         str(llama_bin),
@@ -664,7 +669,7 @@ def cmd_serve(args):
         '--n-gpu-layers', str(args.layers),
         '--threads', str(args.threads),
         '--threads-batch', str(threads_batch),
-        '-b', str(args.batch),
+        '-b', str(effective_batch),
         '-ub', str(args.ubatch),
         '--temp', str(args.temp),
         '--top-p', str(args.top_p),
@@ -740,6 +745,11 @@ def cmd_serve(args):
                 print(f"Notice: Auto-disabled draft-mtp because --parallel {parallel_slots} > 1.")
             else:
                 cmd += ['--spec-type', 'draft-mtp']
+                if is_blackwell_gpu() and effective_ctx >= 131072:
+                    print(
+                        f"[WARN] Long-Context MTP on Blackwell: draft-mtp active at {effective_ctx} ctx "
+                        f"allocates 2x KV contexts and increases prefill/TDR pressure."
+                    )
 
     if raw_extra:
         if parallel_slots > 1:

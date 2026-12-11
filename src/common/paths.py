@@ -211,6 +211,77 @@ def is_basalt_ada_gpu(hw: Optional[Dict[str, Any]] = None) -> bool:
     return bool(re.search(r'(rtx\s*40\d{2}|rtx\s*[456]000\s*ada|ada\s*lovelace|\bl40s?\b|\bl4\b|sm_89)', name))
 
 
+BLACKWELL_COMPUTE_CAPS: Tuple[str, ...] = ('10.0', '10.1', '12.0', '12.1')
+_UNSET = object()
+
+
+def is_blackwell_gpu(hw: Optional[Dict[str, Any]] = None) -> bool:
+    """Returns True when the detected NVIDIA GPU is Blackwell (sm_100/sm_120, e.g. RTX 50xx)."""
+    if sys.platform == 'darwin':
+        return False
+    profile = hw if hw is not None else load_hardware()
+    gpu = profile.get('gpu', {}) if isinstance(profile, dict) else {}
+    accel = str(gpu.get('acceleration', '')).lower()
+    if accel and accel != 'cuda':
+        return False
+    if _gpu_compute_cap(gpu) in BLACKWELL_COMPUTE_CAPS:
+        return True
+    name = str(gpu.get('name', '')).lower()
+    return bool(re.search(r'(rtx\s*50\d{2}|rtx\s*pro\s*\d{4}\s*blackwell|blackwell|sm_120|sm_100|\bgb20\d\b)', name))
+
+
+def get_windows_tdr_delay() -> Optional[int]:
+    """Reads Windows WDDM GraphicsDrivers TdrDelay in seconds, or None if unset/unavailable."""
+    if os.name != 'nt':
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SYSTEM\CurrentControlSet\Control\GraphicsDrivers') as key:
+            val, _ = winreg.QueryValueEx(key, 'TdrDelay')
+            return int(val)
+    except Exception:
+        return None
+
+
+def apply_blackwell_long_context_guards(
+    effective_ctx: int,
+    batch: int,
+    hw: Optional[Dict[str, Any]] = None,
+    tdr_delay: Any = _UNSET,
+    platform_name: Optional[str] = None,
+) -> Tuple[int, List[str]]:
+    """Clamps batch size and emits TDR warnings on Windows Blackwell GPUs at >=131072 context."""
+    plat = platform_name or get_platform_name()
+    if plat != 'windows' or effective_ctx < 131072 or not is_blackwell_gpu(hw):
+        return batch, []
+
+    warnings: List[str] = []
+    raw_tdr = get_windows_tdr_delay() if tdr_delay is _UNSET else tdr_delay
+    effective_tdr = raw_tdr if raw_tdr is not None else 2
+    if effective_tdr < 10:
+        clamped = min(batch, 1024)
+        tdr_desc = f'{raw_tdr}s' if raw_tdr is not None else 'unset (default 2s)'
+        if clamped < batch:
+            warnings.append(
+                f"Blackwell Windows TDR guard: TdrDelay is {tdr_desc} at {effective_ctx} ctx; "
+                f"clamping batch -b {batch} -> {clamped}. Set TdrDelay >= 30s in GraphicsDrivers to prevent nvlddmkm TDR resets."
+            )
+        else:
+            warnings.append(
+                f"Blackwell Windows TDR guard: TdrDelay is {tdr_desc} at {effective_ctx} ctx; "
+                f"set TdrDelay >= 30s in GraphicsDrivers to prevent nvlddmkm TDR resets during long prefill."
+            )
+        return clamped, warnings
+
+    clamped = min(batch, 2048)
+    if clamped < batch:
+        warnings.append(
+            f"Blackwell long-context guard: clamping batch -b {batch} -> {clamped} at {effective_ctx} ctx "
+            f"(TdrDelay={effective_tdr}s) to keep per-step kernel latency safe."
+        )
+    return clamped, warnings
+
+
 def get_platform_name() -> str:
     """Returns normalized platform identifier: 'windows', 'macos', or 'linux'."""
     if os.name == 'nt' or sys.platform.startswith('win'):
@@ -227,7 +298,11 @@ def get_executable_name(name: str) -> str:
     return name
 
 
-def build_binary_env(bin_path: Path, base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+def build_binary_env(
+    bin_path: Path,
+    base_env: Optional[Dict[str, str]] = None,
+    hw: Optional[Dict[str, Any]] = None,
+) -> Dict[str, str]:
     """
     Constructs an environment dictionary with the binary's parent directory prepended
     to PATH (Windows DLLs), LD_LIBRARY_PATH (Linux .so), and DYLD_LIBRARY_PATH (macOS .dylib)
@@ -248,6 +323,9 @@ def build_binary_env(bin_path: Path, base_env: Optional[Dict[str, str]] = None) 
         env['DYLD_LIBRARY_PATH'] = f"{bin_parent}:{cur_dyld}" if cur_dyld else bin_parent
         cur_fb = env.get('DYLD_FALLBACK_LIBRARY_PATH', '')
         env['DYLD_FALLBACK_LIBRARY_PATH'] = f"{bin_parent}:{cur_fb}" if cur_fb else bin_parent
+    if is_blackwell_gpu(hw):
+        # Avoid Blackwell (sm_120) CUDA Graph / GSP reset hangs while allowing explicit env overrides.
+        env.setdefault('GGML_CUDA_DISABLE_GRAPHS', '1')
     return env
 
 

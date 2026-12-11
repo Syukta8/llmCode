@@ -28,6 +28,7 @@ from src.common.paths import (
     LOG_FILE,
     STRATA_RUNTIME_CONFIG,
     _atomic_write_json,
+    apply_blackwell_long_context_guards,
     build_binary_env,
     get_basalt_binary,
     get_basalt_convert_script,
@@ -40,6 +41,7 @@ from src.common.paths import (
     get_unsloth_python,
     is_apple_silicon,
     is_basalt_supported,
+    is_blackwell_gpu,
     is_unsloth_supported,
     load_config,
     load_hardware,
@@ -966,12 +968,54 @@ def index():
 
 _status_cache = {'health': None, 'system': {'gpu': {'available': False}, 'ram': {}}}
 _status_cache_lock = threading.Lock()
+_diagnosed_crashed_pid: Optional[int] = None
+
+
+def diagnose_engine_crash_log(log_path: Path, tail_bytes: int = 8192) -> Optional[str]:
+    """Inspects the tail of llama-server.log for CUDA/Blackwell crash signatures and returns an actionable hint."""
+    try:
+        if not log_path.is_file():
+            return None
+        size = log_path.stat().st_size
+        with open(log_path, 'rb') as f:
+            if size > tail_bytes:
+                f.seek(-tail_bytes, os.SEEK_END)
+            tail = f.read().decode('utf-8', errors='replace')
+    except Exception:
+        return None
+    if 'CUDA error: unknown error' in tail or 'ggml_backend_cuda_buffer_set_tensor' in tail:
+        return (
+            "CUDA unknown error detected (often Windows WDDM TDR reset / nvlddmkm Event 14/153 or Blackwell sm_120 graph hang). "
+            "Check Event Viewer -> System (nvlddmkm), ensure TdrDelay >= 30s, keep GGML_CUDA_DISABLE_GRAPHS=1, and reduce -b (e.g. <= 1024) or context."
+        )
+    if 'CUDA error:' in tail or 'ggml-cuda.cu' in tail:
+        return "CUDA kernel/memory error detected in llama-server.log; try lowering context/batch (-b) or disabling CUDA graphs (GGML_CUDA_DISABLE_GRAPHS=1)."
+    return None
+
+
+def _check_unexpected_engine_crash() -> None:
+    """Logs a single diagnostic hint when the managed engine process exits with a non-zero return code."""
+    global _diagnosed_crashed_pid
+    with lock:
+        p = proc
+        if p is None:
+            return
+        rc = p.poll()
+        if rc is None or rc == 0 or _diagnosed_crashed_pid == p.pid:
+            return
+        _diagnosed_crashed_pid = p.pid
+    hint = diagnose_engine_crash_log(LOG_FILE)
+    if hint:
+        append_log(f"[DIAG] Engine PID {p.pid} exited (code={rc}): {hint}")
+    else:
+        append_log(f"[DIAG] Engine PID {p.pid} exited unexpectedly (code={rc}).")
 
 
 def _status_poller(interval=3.0):
     """Refreshes slow probes off the request path so /api/status never blocks on llama-server or nvidia-smi."""
     while not _poller_stop.is_set():
         try:
+            _check_unexpected_engine_crash()
             health = server_health()
             system = system_status()
             with _status_cache_lock:
@@ -1690,6 +1734,9 @@ def launch_backend_process(backend, path, params):
         if not server_bin.is_file():
             raise HTTPException(400, f'llama-server not found at {server_bin}')
         supported = get_binary_supported_flags(server_bin)
+        effective_batch, bw_warnings = apply_blackwell_long_context_guards(effective_ctx, params.batch)
+        for w in bw_warnings:
+            append_log(f"[WARN] {w}")
         args = [
             str(server_bin), '--model', str(path), '--alias', params.alias,
             '--host', bind_host, '--port', str(PORT),
@@ -1698,7 +1745,7 @@ def launch_backend_process(backend, path, params):
             '--n-gpu-layers', str(params.layers),
             '--threads', str(params.threads),
             '--threads-batch', str(getattr(params, 'threads_batch', params.threads)),
-            '-b', str(params.batch),
+            '-b', str(effective_batch),
             '-ub', str(params.ubatch),
             '--temp', str(params.temp),
             '--top-p', str(params.top_p),
@@ -1748,6 +1795,10 @@ def launch_backend_process(backend, path, params):
                 append_log(
                     f"[WARN] Long-Context MTP Trap: draft-mtp active with extended context ({effective_ctx} > native {orig_ctx}, extend={ctx_ext}). "
                     f"Dense MTP attention scales quadratically and allocates 2x KV contexts."
+                )
+            elif is_blackwell_gpu() and effective_ctx >= 131072:
+                append_log(
+                    f"[WARN] Long-Context MTP on Blackwell: draft-mtp active at {effective_ctx} ctx allocates 2x KV contexts and increases prefill/TDR pressure."
                 )
         if mmproj_mode == 'auto' and sibling_mmproj and sibling_mmproj.get('path'):
             args.extend(['--mmproj', str(sibling_mmproj['path'])])
@@ -1879,25 +1930,42 @@ def _sync_harness_configs_sync(
     backend: str = 'llama.cpp',
     cfg: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Synchronously writes the OpenCode config on Deploy; Claude/Codex wait for `_sync_external_harnesses`.
+    """Synchronously writes OpenCode, Claude, and Codex global configs on Deploy.
 
-    Why split: per C3 the endpoint/model overrides are merged directly into each harness's real global
-    config only AFTER a verified base URL exists (native probe or started LiteLLM proxy). Writing `:8180`
-    speculatively here would point Claude at a proxy that may never come up.
+    Why: users expect all selected/installed harness configs to update immediately on Deploy click.
+    Claude points at the LiteLLM proxy (`:8180`) and Codex points at the engine (or proxy for
+    mlx/unsloth/basalt); `_sync_external_harnesses` starts the proxy after engine readiness and
+    reverts Claude/Codex if engine startup or proxy startup fails.
     """
     cfg_now = cfg if cfg is not None else load_config()
     selected = set(get_selected_agents(cfg_now))
     agents = cfg_now.get('agents', {})
     want_opencode = 'opencode' in selected or bool(agents.get('opencode_installed'))
+    want_claude = 'claude' in selected or bool(agents.get('claude_installed'))
+    want_codex = 'codex' in selected or bool(agents.get('codex_installed'))
 
     proxy_port = PORT + PROXY_PORT_OFFSET
+    is_loopback_proxied = backend in ('mlx', 'unsloth', 'basalt')
 
     if want_opencode:
-        oc_port = proxy_port if backend in ('mlx', 'unsloth', 'basalt') else PORT
+        oc_port = proxy_port if is_loopback_proxied else PORT
         try:
             write_opencode_config(None, alias, oc_port, context_limit=context)
         except Exception as exc:
             print(f'[harness-sync] OpenCode config sync failed: {exc}', flush=True)
+
+    if want_claude:
+        try:
+            write_claude_settings(HOME, f'http://127.0.0.1:{proxy_port}', alias, context=context, update_global=True)
+        except Exception as exc:
+            print(f'[harness-sync] Claude settings sync failed: {exc}', flush=True)
+
+    if want_codex:
+        codex_port = proxy_port if is_loopback_proxied else PORT
+        try:
+            write_codex_default_config(HOME, f'http://127.0.0.1:{codex_port}', alias, context=context, update_global=True)
+        except Exception as exc:
+            print(f'[harness-sync] Codex config sync failed: {exc}', flush=True)
 
 
 def _sync_external_harnesses(
@@ -1928,12 +1996,22 @@ def _sync_external_harnesses(
     key = expected_key or ''
     proxy_bind = '0.0.0.0' if (is_loopback_proxied and lan_access) else '127.0.0.1'
 
-    # Engine readiness first: harness configs must point at a verified-live endpoint, not a spawning one.
+    # Engine readiness first: LiteLLM proxy only starts against a verified-live engine.
     if not _wait_engine_ready(proc, deploy_gen):
         append_log('[harness-sync] Aborted: engine not ready or deploy superseded before proxy start.')
+        with lock:
+            superseded = deploy_gen is not None and _deploy_generation != deploy_gen
+        if not superseded:
+            revert_targets = [h for h, w in (('claude', want_claude), ('codex', want_codex)) if w]
+            if revert_targets:
+                try:
+                    revert_harness_configs(HOME, harnesses=revert_targets)
+                except Exception as exc:
+                    append_log(f'[harness-sync] Revert after engine failure failed: {exc}')
         return
 
     proxy_url: Optional[str] = None
+    proxy_failed = False
     if want_claude or backend != 'llama.cpp' or need_proxy:
         try:
             with lock:
@@ -1952,6 +2030,7 @@ def _sync_external_harnesses(
             else:
                 proxy_url = ensure_litellm_proxy(f'http://127.0.0.1:{PORT}', PORT, alias, key)
         except Exception as exc:
+            proxy_failed = True
             append_log(f'[harness-sync] LiteLLM proxy start failed: {exc}')
             print(f'[harness-sync] LiteLLM proxy start failed: {exc}', flush=True)
 
@@ -1964,6 +2043,21 @@ def _sync_external_harnesses(
                 stop_litellm_proxy()
                 return
 
+    if proxy_failed or (want_claude and not proxy_url):
+        with lock:
+            superseded = deploy_gen is not None and _deploy_generation != deploy_gen
+        if not superseded:
+            revert_targets = []
+            if want_claude:
+                revert_targets.append('claude')
+            if want_codex and is_loopback_proxied:
+                revert_targets.append('codex')
+            if revert_targets:
+                try:
+                    revert_harness_configs(HOME, harnesses=revert_targets)
+                except Exception as exc:
+                    append_log(f'[harness-sync] Revert after proxy failure failed: {exc}')
+
     if want_claude and proxy_url:
         with lock:
             stale = deploy_gen is not None and _deploy_generation != deploy_gen
@@ -1971,12 +2065,12 @@ def _sync_external_harnesses(
             append_log('[harness-sync] Aborted: deploy superseded before Claude config write.')
             return
         try:
-            # Direct merge into ~/.claude/settings.json; only reached once the proxy URL is verified live.
+            # Direct merge into ~/.claude/settings.json; confirms/updates against live proxy URL.
             write_claude_settings(HOME, proxy_url, alias, context=context, update_global=True)
         except Exception as exc:
             print(f'[harness-sync] Claude settings sync failed: {exc}', flush=True)
 
-    if want_codex:
+    if want_codex and not (proxy_failed and is_loopback_proxied):
         with lock:
             stale = deploy_gen is not None and _deploy_generation != deploy_gen
         if stale:
@@ -1988,6 +2082,13 @@ def _sync_external_harnesses(
             write_codex_default_config(HOME, base_url, alias, context=context, update_global=True)
         except Exception as exc:
             print(f'[harness-sync] Codex config sync failed: {exc}', flush=True)
+            with lock:
+                superseded = deploy_gen is not None and _deploy_generation != deploy_gen
+            if not superseded:
+                try:
+                    revert_harness_configs(HOME, harnesses=('codex',))
+                except Exception as rev_exc:
+                    append_log(f'[harness-sync] Codex revert after resolve failure failed: {rev_exc}')
 
 
 @app.post('/api/start')
