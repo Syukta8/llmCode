@@ -488,6 +488,43 @@ class TestHarnessIntegration(unittest.TestCase):
                 adapter._translate_thinking_to_openai(request, translated, custom_llm_provider='openai')
                 self.assertEqual(translated['reasoning_effort'], expected)
 
+    def test_stop_and_uninstall_preserve_mcp_servers(self):
+        """Engine stop (revert_harness_configs) and uninstall (cleanup_agent_configs) keep CLI MCPs intact."""
+        from src.common.harness_config import (
+            cleanup_agent_configs,
+            revert_harness_configs,
+            write_claude_mcp_config,
+            write_opencode_config,
+        )
+
+        mcp_servers = {
+            'repowise': {'command': 'uvx', 'args': ['repowise', 'mcp', '--transport', 'stdio']},
+            'tavily': {'command': 'npx', 'args': ['-y', 'tavily-mcp'], 'env': {'TAVILY_API_KEY': 'tvly-test'}},
+        }
+        oc_path = write_opencode_config(
+            self.tmp_dir, 'llamacpp', 8080, context_limit=65536, mcp_servers=mcp_servers, home=self.home_dir
+        )
+        claude_mcp_path = write_claude_mcp_config(self.home_dir, mcp_servers=mcp_servers)
+        cfg_dir = self.tmp_dir / 'config'
+        mcp_sec = cfg_dir / 'mcp_secrets.json'
+        mcp_sec.write_text('{"tavily": {"TAVILY_API_KEY": "tvly-test"}}\n', encoding='utf-8')
+
+        # Engine stop reverts model/provider overrides but keeps opencode MCP servers.
+        revert_harness_configs(home=self.home_dir, config_dir=cfg_dir)
+        oc_after_stop = json.loads(oc_path.read_text(encoding='utf-8'))
+        self.assertNotIn('model', oc_after_stop)
+        self.assertIn('repowise', oc_after_stop['mcp']['servers'])
+        self.assertIn('tavily', oc_after_stop['mcp']['servers'])
+
+        # Uninstall deletes mcp_secrets.json but leaves CLI MCP entries untouched.
+        cleanup_agent_configs(home=self.home_dir, config_dir=cfg_dir)
+        self.assertFalse(mcp_sec.exists())
+        oc_after_uninstall = json.loads(oc_path.read_text(encoding='utf-8'))
+        self.assertIn('repowise', oc_after_uninstall['mcp']['servers'])
+        self.assertIn('tavily', oc_after_uninstall['mcp']['servers'])
+        claude_after_uninstall = json.loads(claude_mcp_path.read_text(encoding='utf-8'))
+        self.assertIn('tavily', claude_after_uninstall['mcpServers'])
+
 
 if __name__ == '__main__':
     unittest.main()

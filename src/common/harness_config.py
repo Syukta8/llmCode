@@ -23,7 +23,7 @@ import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.common.harness import CODEX_KEY_ENV, CODEX_PROFILE, claude_env
 from src.common.paths import (
@@ -392,19 +392,26 @@ def _claude_managed_env_keys() -> List[str]:
     return list(claude_env('http://127.0.0.1:0', 'alias').keys())
 
 
-def revert_harness_configs(home: Optional[Path] = None, config_dir: Optional[Path] = None) -> List[str]:
+def revert_harness_configs(
+    home: Optional[Path] = None,
+    config_dir: Optional[Path] = None,
+    harnesses: Optional[Iterable[str]] = None,
+) -> List[str]:
     """
     Restores the user's original global harness configs (C2): for each active harness in
-    `harness_state.json`, a key is restored/deleted ONLY when its current value still equals what
-    llmCode wrote — later user edits are never clobbered. Codex editing is stdlib line-based so
-    Python 3.10 uninstall works without tomli (tomllib/tomli used only as an optional validator).
-    Returns the list of changed file paths.
+    `harness_state.json` (optionally filtered by `harnesses`), a key is restored/deleted ONLY when
+    its current value still equals what llmCode wrote — later user edits are never clobbered. Codex
+    editing is stdlib line-based so Python 3.10 uninstall works without tomli (tomllib/tomli used
+    only as an optional validator). Returns the list of changed file paths.
     """
     base = Path(home) if home is not None else Path.home()
     state = load_harness_state(config_dir)
+    target_harnesses = set(harnesses) if harnesses is not None else None
     changed: List[str] = []
 
     for harness, entry in state.items():
+        if target_harnesses is not None and harness not in target_harnesses:
+            continue
         if not isinstance(entry, dict) or not entry.get('active'):
             continue
         originals: Dict[str, Any] = entry.get('original_values') or {}
@@ -478,16 +485,6 @@ def revert_harness_configs(home: Optional[Path] = None, config_dir: Optional[Pat
                             touched = True
                 if isinstance(data.get('providers'), dict) and not data['providers']:
                     data.pop('providers', None)
-                # Remove llmCode MCP entries written by deploy-time sync ONLY when they still equal
-                # what we wrote (conditional-revert rule protects any user edits). User servers untouched.
-                mcp_root = data.get('mcp') if isinstance(data.get('mcp'), dict) else None
-                mcp_servers = mcp_root.get('servers') if isinstance(mcp_root, dict) else None
-                if isinstance(mcp_servers, dict):
-                    owned = [n for n in list(mcp_servers.keys()) if f'mcp.servers.{n}' in written]
-                    for name in owned:
-                        if mcp_servers[name] == written[f'mcp.servers.{name}']:
-                            mcp_servers.pop(name, None)
-                            touched = True
                 if touched and _write_json_merged(cfg_path, data):
                     changed.append(str(cfg_path))
         except ValueError:
@@ -1339,45 +1336,7 @@ def cleanup_agent_configs(
     # 2. Remove legacy isolated files/shims from pre-C3 versions.
     cleaned.extend(remove_legacy_llmcode_artifacts(home=base, venv_dir=venv_dir))
 
-    # 3. Strip llmCode Tier-2 MCP entries from harness configs + remove secrets file.
-    tier2_names = {k for k, v in DEFAULT_MCP_CATALOG.items() if v.get('tier') == 2}
-    if tier2_names:
-        # Claude (~/.claude.json)
-        claude_mcp = base / '.claude.json'
-        if claude_mcp.is_file():
-            try:
-                cdata = json.loads(claude_mcp.read_text(encoding='utf-8'))
-                if isinstance(cdata, dict) and isinstance(cdata.get('mcpServers'), dict):
-                    removed_any = False
-                    for t2 in tier2_names:
-                        if t2 in cdata['mcpServers']:
-                            cdata['mcpServers'].pop(t2, None)
-                            removed_any = True
-                    if removed_any:
-                        with _harness_io_lock:
-                            _atomic_write_text(claude_mcp, json.dumps(cdata, indent=2) + '\n')
-                        cleaned.append(str(claude_mcp))
-            except Exception:
-                pass
-        # OpenCode (~/.config/opencode/opencode.jsonc)
-        oc_cfg = base / '.config' / 'opencode' / 'opencode.jsonc'
-        if oc_cfg.is_file():
-            try:
-                odata = _read_jsonc_object(oc_cfg)
-                smap = (odata.get('mcp') or {}).get('servers')
-                if isinstance(smap, dict):
-                    removed_any = False
-                    for t2 in tier2_names:
-                        if t2 in smap:
-                            smap.pop(t2, None)
-                            removed_any = True
-                    if removed_any:
-                        with _harness_io_lock:
-                            _atomic_write_text(oc_cfg, json.dumps(odata, indent=2) + '\n')
-                        cleaned.append(str(oc_cfg))
-            except Exception:
-                pass
-
+    # 3. Remove local MCP secrets file (leave CLI MCP server entries intact).
     cfg_root = Path(config_dir) if config_dir is not None else None
     mcp_sec = (cfg_root / MCP_SECRETS_FILE.name) if cfg_root is not None else MCP_SECRETS_FILE
     try:
