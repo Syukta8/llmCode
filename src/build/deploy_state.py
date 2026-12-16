@@ -42,7 +42,7 @@ PRUNE_DIRS = {
     '.git', '.venv', 'venv', '__pycache__', 'models', 'logs',
     'node_modules', 'llama.cpp', 'unsloth', 'strata', 'basalt',
     'koboldcpp', 'ollama', 'windows', 'linux', 'macos',
-    'ollama_dist', 'mlx-venv', 'unsloth-venv',
+    'ollama_dist', 'mlx-venv', 'unsloth-venv', 'unsloth-studio',
 }
 
 # P1-13: test-only subtrees never require a dashboard restart on their own.

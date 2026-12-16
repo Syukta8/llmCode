@@ -250,7 +250,7 @@ class TestDeploymentHardening(unittest.TestCase):
         self.assertTrue(bool(captured['env'].get('STRATA_API_KEY')))
 
     def test_unsloth_launch_loopback_env_key_and_trust_remote_code_gate(self):
-        """Unsloth Studio defaults to loopback, enforces --disable-tools, strips --enable-tools/--secure, and isolates UNSLOTH_STUDIO_DIR."""
+        """Unsloth Studio defaults to loopback, enforces --disable-tools, strips --enable-tools/--secure, and isolates UNSLOTH_STUDIO_HOME."""
         fake_cli = self.root / 'unsloth'
         fake_cli.write_bytes(b'#!/bin/sh\n')
         studio_dir = self.root / 'unsloth-studio'
@@ -290,7 +290,7 @@ class TestDeploymentHardening(unittest.TestCase):
         self.assertNotIn('--enable-tools', args)
         self.assertNotIn('--secure', args)
         self.assertNotIn('--api-key', args)
-        self.assertEqual(captured['env'].get('UNSLOTH_STUDIO_DIR'), str(studio_dir))
+        self.assertEqual(captured['env'].get('UNSLOTH_STUDIO_HOME'), str(studio_dir))
         self.assertEqual(captured['env'].get('UNSLOTH_DISABLE_TOOLS'), '1')
 
     def test_basalt_launch_loopback_config_and_ada_selection(self):

@@ -688,7 +688,8 @@ def _serve_unsloth(args):
     studio_dir = get_unsloth_studio_dir()
     studio_dir.mkdir(parents=True, exist_ok=True)
     env = build_binary_env(unsloth_cli)
-    env['UNSLOTH_STUDIO_DIR'] = str(studio_dir)
+    env['UNSLOTH_STUDIO_HOME'] = str(studio_dir)
+    env['STUDIO_HOME'] = str(studio_dir)
     env['UNSLOTH_DISABLE_TOOLS'] = '1'
     env['PYTHONUNBUFFERED'] = '1'
 

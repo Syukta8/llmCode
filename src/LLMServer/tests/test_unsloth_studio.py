@@ -35,7 +35,7 @@ class TestUnslothStudio(unittest.TestCase):
         self.studio_dir.mkdir(parents=True, exist_ok=True)
         self.api_key_file = self.config_dir / 'api_key'
         self.agent_env_file = self.config_dir / 'agent.env'
-        self.fake_cli = self.root / 'bin' / 'linux' / 'unsloth-venv' / 'bin' / 'unsloth'
+        self.fake_cli = self.studio_dir / 'unsloth_studio' / 'bin' / 'unsloth'
         self.fake_cli.parent.mkdir(parents=True, exist_ok=True)
         self.fake_cli.write_text('#!/bin/sh\n', encoding='utf-8')
 
@@ -135,7 +135,7 @@ class TestUnslothStudio(unittest.TestCase):
             self.assertIn('--ctx-size', args)
 
             popen_env = mock_sub.Popen.call_args.kwargs['env']
-            self.assertEqual(popen_env['UNSLOTH_STUDIO_DIR'], str(self.studio_dir))
+            self.assertEqual(popen_env['UNSLOTH_STUDIO_HOME'], str(self.studio_dir))
             self.assertEqual(popen_env['UNSLOTH_DISABLE_TOOLS'], '1')
 
             self.assertEqual(server_app.get_current_api_key(), minted)
@@ -159,8 +159,8 @@ class TestUnslothStudio(unittest.TestCase):
         self.assertEqual(found, 'sk-unsloth-AuthDirKey999')
 
     def test_install_unsloth_studio_isolated_venv(self):
-        venv_dir = self.root / 'bin' / 'linux' / 'unsloth-venv'
         studio_dir = self.root / 'bin' / 'linux' / 'unsloth-studio'
+        venv_dir = studio_dir / 'unsloth_studio'
         calls = []
 
         def fake_run(cmd, **kwargs):
@@ -183,7 +183,7 @@ class TestUnslothStudio(unittest.TestCase):
         self.assertTrue(ok)
         setup_calls = [c for c in calls if len(c[0]) >= 3 and c[0][1:3] == ['studio', 'setup']]
         self.assertEqual(len(setup_calls), 1)
-        self.assertEqual(setup_calls[0][1]['UNSLOTH_STUDIO_DIR'], str(studio_dir))
+        self.assertEqual(setup_calls[0][1]['UNSLOTH_STUDIO_HOME'], str(studio_dir))
 
 
 if __name__ == '__main__':

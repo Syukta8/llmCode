@@ -1936,7 +1936,8 @@ def launch_backend_process(backend, path, params):
     if backend == 'unsloth':
         studio_dir = get_unsloth_studio_dir()
         studio_dir.mkdir(parents=True, exist_ok=True)
-        env['UNSLOTH_STUDIO_DIR'] = str(studio_dir)
+        env['UNSLOTH_STUDIO_HOME'] = str(studio_dir)
+        env['STUDIO_HOME'] = str(studio_dir)
         env['UNSLOTH_DISABLE_TOOLS'] = '1'
         env['PYTHONUNBUFFERED'] = '1'
     elif backend == 'strata':

@@ -1368,8 +1368,13 @@ def install_unsloth_source(hw: Dict[str, Any], upgrade: bool = False) -> bool:
             raise RuntimeError(f"unsloth CLI not found at {unsloth_cli} after install")
 
         studio_dir.mkdir(parents=True, exist_ok=True)
-        studio_env = {**os.environ, 'UNSLOTH_STUDIO_DIR': str(studio_dir)}
-        print(f"Running `unsloth studio setup` (isolated state: {studio_dir}) ...")
+        studio_env = {
+            **os.environ,
+            'UNSLOTH_STUDIO_HOME': str(studio_dir),
+            'STUDIO_HOME': str(studio_dir),
+            'UNSLOTH_PYTHON': str(venv_py),
+        }
+        print(f"Running `unsloth studio setup` (UNSLOTH_STUDIO_HOME={studio_dir}) ...")
         subprocess.run([str(unsloth_cli), 'studio', 'setup'], env=studio_env, check=True)
 
         print(f"Unsloth Studio ready at {unsloth_cli}")
@@ -2540,7 +2545,7 @@ def main(
         unsloth_cli = get_unsloth_cli()
         u_note = f" [Already present at {unsloth_cli}]" if unsloth_cli.is_file() else " [Not installed]"
         print(f"\nBackend Engine: unsloth (Unsloth Studio · GGUF + OpenAI/Anthropic API){u_note}")
-        print("  [1] Install / upgrade Unsloth Studio in isolated bin/<plat>/unsloth-venv")
+        print("  [1] Install / upgrade Unsloth Studio in isolated bin/<plat>/unsloth-studio")
         print("  [2] Skip (opt-in)")
         if non_interactive and 'unsloth' in requested_engines:
             unsloth_choice = '1'

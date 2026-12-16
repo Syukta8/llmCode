@@ -135,14 +135,14 @@ def get_mlx_venv_dir() -> Path:
     return BIN_DIR / 'macos' / 'mlx-venv'
 
 
-def get_unsloth_venv_dir() -> Path:
-    """Returns the dedicated virtualenv directory for Unsloth Studio under bin/<platform>/unsloth-venv."""
-    return BIN_DIR / get_platform_name() / 'unsloth-venv'
-
-
 def get_unsloth_studio_dir() -> Path:
-    """Returns the repo-isolated Unsloth Studio state/auth directory under bin/<platform>/unsloth-studio."""
+    """Returns the repo-isolated Unsloth Studio home directory under bin/<platform>/unsloth-studio."""
     return BIN_DIR / get_platform_name() / 'unsloth-studio'
+
+
+def get_unsloth_venv_dir() -> Path:
+    """Returns the Unsloth Studio virtualenv at <UNSLOTH_STUDIO_HOME>/unsloth_studio expected by `unsloth studio setup`."""
+    return get_unsloth_studio_dir() / 'unsloth_studio'
 
 
 def get_strata_dir() -> Path:
