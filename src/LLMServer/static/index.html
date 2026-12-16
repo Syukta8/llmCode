@@ -398,7 +398,7 @@
         <label>Backend Engine</label>
         <select id="backendEngine" onchange="onBackendChange()">
           <option value="llama.cpp" selected>llama.cpp (Standard / High-perf)</option>
-          <option value="unsloth" id="unslothBackendOpt">Unsloth (HF / 4-bit)</option>
+          <option value="unsloth" id="unslothBackendOpt">Unsloth Studio (GGUF / Native API)</option>
           <option value="strata" id="strataBackendOpt">Strata (GGUF MoE)</option>
           <option value="basalt" id="basaltBackendOpt">Basalt (.basalt · NVIDIA CUDA)</option>
           <option value="mlx" id="mlxBackendOpt">MLX (mlx-lm · Apple Silicon)</option>
@@ -461,32 +461,6 @@
         <select id="mlxTrustRemoteCode">
           <option value="false" selected>OFF (Safe default)</option>
           <option value="true">ON (--trust-remote-code)</option>
-        </select>
-      </div>
-      <div class="field unsloth-only-field" style="display:none;">
-        <label>4-bit Quantization</label>
-        <select id="unslothLoadIn4bit">
-          <option value="true" selected>ON (4-bit NF4 / FastLanguageModel)</option>
-          <option value="false">OFF (Full precision)</option>
-        </select>
-      </div>
-      <div class="field unsloth-only-field" style="display:none;">
-        <label>Compute Dtype (--dtype)</label>
-        <select id="unslothDtype">
-          <option value="auto" selected>Auto</option>
-          <option value="bfloat16">bfloat16</option>
-          <option value="float16">float16</option>
-        </select>
-      </div>
-      <div class="field unsloth-only-field" style="display:none;">
-        <label>Max Tokens (--max-tokens)</label>
-        <input id="unslothMaxTokens" type="number" min="1" max="1048576" step="256" value="4096">
-      </div>
-      <div class="field unsloth-only-field" style="display:none;">
-        <label>Trust Remote Code <span class="badge">Loopback only</span></label>
-        <select id="unslothTrustRemoteCode">
-          <option value="false" selected>OFF (Safe default)</option>
-          <option value="true">ON (Loopback dashboard only)</option>
         </select>
       </div>
       <div class="field basalt-only-field" style="display:none;">
@@ -947,22 +921,20 @@ function onBackendChange() {
   const isMlx = be === 'mlx';
   const isUnsloth = be === 'unsloth';
   const isBasalt = be === 'basalt';
-  const isHf = isMlx || isUnsloth;
   $('alias').value = standardAliasFor(be);
-  document.querySelectorAll('.gguf-only-field').forEach(el => { el.style.display = isHf ? 'none' : ''; });
+  document.querySelectorAll('.gguf-only-field').forEach(el => { el.style.display = isMlx ? 'none' : ''; });
   document.querySelectorAll('.mlx-only-field').forEach(el => { el.style.display = isMlx ? '' : 'none'; });
-  document.querySelectorAll('.unsloth-only-field').forEach(el => { el.style.display = isUnsloth ? '' : 'none'; });
   document.querySelectorAll('.basalt-only-field').forEach(el => { el.style.display = isBasalt ? '' : 'none'; });
   const repoIn = $('mlxRepoInput');
   if (repoIn) {
-    repoIn.style.display = isHf ? 'block' : 'none';
+    repoIn.style.display = (isMlx || isUnsloth) ? 'block' : 'none';
     repoIn.placeholder = isUnsloth
-      ? 'Or enter Hugging Face repo ID (e.g. unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit)'
+      ? 'Or enter Hugging Face GGUF ref (e.g. unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS)'
       : 'Or enter Hugging Face MLX repo ID (e.g. mlx-community/Qwen2.5-Coder-7B-Instruct-4bit)';
   }
   const lbl = $('selectedModelLabel');
   if (lbl && lbl.firstChild) {
-    lbl.firstChild.textContent = isHf ? 'Selected HF/MLX Model ' : (isBasalt ? 'Selected .basalt Pack ' : 'Selected GGUF Model ');
+    lbl.firstChild.textContent = isMlx ? 'Selected HF/MLX Model ' : (isBasalt ? 'Selected .basalt Pack ' : 'Selected GGUF Model ');
   }
   const lanSel = $('lanAccess');
   lanSel.disabled = false;
@@ -977,7 +949,7 @@ function onLanAccessChange() {
   const be = $('backendEngine').value;
   const lanNote = $('lanNotice');
   if (lanNote) {
-    if (be === 'mlx' || be === 'unsloth' || be === 'basalt') {
+    if (be === 'mlx' || be === 'basalt') {
       lanNote.textContent = lan ? '0.0.0.0 via LiteLLM auth proxy' : '127.0.0.1 (Local only)';
     } else {
       lanNote.textContent = lan ? '0.0.0.0 (LAN exposed)' : '127.0.0.1 (Local only)';
@@ -1011,7 +983,7 @@ async function refreshStatus() {
     if (unslothOpt) {
       const ready = Boolean(s.unsloth_ready);
       unslothOpt.disabled = !ready;
-      unslothOpt.textContent = ready ? 'Unsloth (HF / 4-bit)' : 'Unsloth (Not installed)';
+      unslothOpt.textContent = ready ? 'Unsloth Studio (GGUF / Native API)' : 'Unsloth Studio (Not installed)';
       unslothOpt.title = ready ? '' : 'Install with: python src/build/setup_binaries.py --engines unsloth';
     }
     const strataOpt = $('strataBackendOpt');
@@ -1099,13 +1071,13 @@ function renderModelDropdown() {
   if (!sel) return;
   const prev = sel.value;
   const be = $('backendEngine') ? $('backendEngine').value : 'llama.cpp';
-  const isHf = be === 'mlx' || be === 'unsloth';
+  const isMlx = be === 'mlx';
   const isBasalt = be === 'basalt';
   sel.replaceChildren();
   // Split shards (index > 1) and MTP/Engram sidecars are never primary-selectable.
   const filtered = (localModels || []).filter(m => {
     if (m.mmproj || m.dspark || m.ple || m.split_shard || m.mtp_sidecar) return false;
-    if (isHf) return m.format === 'mlx';
+    if (isMlx) return m.format === 'mlx';
     if (isBasalt) return m.format === 'basalt';
     return m.format === 'gguf';
   });
@@ -1127,7 +1099,7 @@ function renderModelDropdown() {
   if (!filtered.length) {
     let o = document.createElement('option');
     o.value = '';
-    o.textContent = isHf
+    o.textContent = isMlx
       ? '(No local HF/MLX dirs — enter HF repo ID below)'
       : (isBasalt ? '(No .basalt packs found — convert GGUF first)' : '(No GGUF models found)');
     sel.append(o);

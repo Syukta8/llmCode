@@ -43,7 +43,9 @@ from src.common.paths import (
     get_strata_binary,
     get_strata_dir,
     get_strata_server_script,
+    get_unsloth_cli,
     get_unsloth_python,
+    get_unsloth_studio_dir,
     get_unsloth_venv_dir,
     is_apple_silicon,
     is_basalt_ada_gpu,
@@ -1322,65 +1324,58 @@ def _torch_index_url_for_hw(hw: Dict[str, Any]) -> Optional[str]:
 
 
 def install_unsloth_source(hw: Dict[str, Any], upgrade: bool = False) -> bool:
-    """Clones/updates unslothai/unsloth into src/unsloth and installs into isolated bin/<plat>/unsloth-venv."""
+    """Installs Unsloth Studio into isolated bin/<plat>/unsloth-venv and runs `unsloth studio setup`."""
     if not is_unsloth_supported(hw):
-        print("Skipping unsloth: requires NVIDIA CUDA, AMD ROCm, or Intel XPU GPU (macOS uses mlx-lm).")
+        print("Skipping unsloth: unsupported platform.")
         return False
 
-    src_dir = SRC_DIR / 'unsloth'
     venv_dir = get_unsloth_venv_dir()
+    studio_dir = get_unsloth_studio_dir()
     venv_py = venv_dir / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python3')
+    unsloth_cli = venv_dir / ('Scripts/unsloth.exe' if os.name == 'nt' else 'bin/unsloth')
 
     try:
-        if not (src_dir / '.git').is_dir():
-            print(f"Cloning Unsloth into {src_dir} ...")
-            subprocess.run(['git', 'clone', '--depth', '1', 'https://github.com/unslothai/unsloth.git', str(src_dir)], check=True)
-        elif upgrade:
-            print(f"Updating Unsloth in {src_dir} ...")
-            subprocess.run(['git', '-C', str(src_dir), 'pull', '--ff-only'], check=True)
-
         if not venv_py.is_file():
             venv_dir.parent.mkdir(parents=True, exist_ok=True)
-            print(f"Creating isolated Unsloth virtualenv at {venv_dir} ...")
+            print(f"Creating isolated Unsloth Studio virtualenv at {venv_dir} ...")
             base_py = getattr(sys, '_base_executable', None) or sys.executable
             subprocess.run([base_py, '-m', 'venv', str(venv_dir)], check=True)
 
-        subprocess.run([str(venv_py), '-m', 'pip', 'install', '--timeout', '60', '--upgrade', 'pip'], check=True)
+        subprocess.run([str(venv_py), '-m', 'pip', 'install', '--timeout', '60', '--upgrade', 'pip', 'uv'], check=True)
 
+        uv_bin = venv_dir / ('Scripts/uv.exe' if os.name == 'nt' else 'bin/uv')
         torch_idx = _torch_index_url_for_hw(hw)
-        torch_cmd = [str(venv_py), '-m', 'pip', 'install', '--timeout', '60']
-        if upgrade:
-            torch_cmd.append('--upgrade')
-        torch_cmd.append('torch')
-        if torch_idx:
-            torch_cmd.extend(['--index-url', torch_idx])
-        print(f"Installing hardware-matched PyTorch into {venv_dir} ...")
-        subprocess.run(torch_cmd, check=True)
+        if uv_bin.is_file():
+            # Always use uv's --torch-backend=auto (never --extra-index-url cu126, whose mirrored
+            # old transitive deps like urllib3/protobuf force uv's first-index resolver to backtrack
+            # unsloth to pre-Studio 2025.x releases).
+            install_cmd = [str(uv_bin), 'pip', 'install', '--python', str(venv_py)]
+            if upgrade:
+                install_cmd.append('--upgrade')
+            install_cmd.extend(['unsloth>=2026.4.1', '--torch-backend=auto'])
+        else:
+            install_cmd = [str(venv_py), '-m', 'pip', 'install', '--timeout', '60']
+            if upgrade:
+                install_cmd.append('--upgrade')
+            install_cmd.append('unsloth>=2026.4.1')
+            if torch_idx:
+                install_cmd.extend(['--extra-index-url', torch_idx])
 
-        subprocess.run(
-            [str(venv_py), '-m', 'pip', 'install', '--timeout', '60', 'fastapi>=0.115.0', 'uvicorn[standard]>=0.30.0'],
-            check=True,
-        )
+        print(f"Installing Unsloth Studio into {venv_dir} ...")
+        subprocess.run(install_cmd, check=True)
 
-        extra = 'windows' if get_platform_name() == 'windows' else 'huggingface'
-        editable_spec = f'{src_dir}[{extra}]'
-        extra_idx_flags = ['--extra-index-url', torch_idx] if torch_idx else []
-        print(f"Installing editable unsloth[{extra}] from {src_dir} ...")
-        res = subprocess.run(
-            [str(venv_py), '-m', 'pip', 'install', '--timeout', '60', '--no-build-isolation', *extra_idx_flags, '-e', editable_spec],
-            check=False,
-        )
-        if res.returncode != 0:
-            subprocess.run(
-                [str(venv_py), '-m', 'pip', 'install', '--timeout', '60', *extra_idx_flags, '-e', editable_spec],
-                check=True,
-            )
+        if not unsloth_cli.is_file():
+            raise RuntimeError(f"unsloth CLI not found at {unsloth_cli} after install")
 
-        subprocess.run([str(venv_py), '-c', 'import unsloth, fastapi'], check=True, capture_output=True)
-        print(f"Unsloth ready at {venv_py}")
+        studio_dir.mkdir(parents=True, exist_ok=True)
+        studio_env = {**os.environ, 'UNSLOTH_STUDIO_DIR': str(studio_dir)}
+        print(f"Running `unsloth studio setup` (isolated state: {studio_dir}) ...")
+        subprocess.run([str(unsloth_cli), 'studio', 'setup'], env=studio_env, check=True)
+
+        print(f"Unsloth Studio ready at {unsloth_cli}")
         return True
     except Exception as e:
-        print(f"Error installing Unsloth from source: {e}")
+        print(f"Error installing Unsloth Studio: {e}")
         return False
 
 
@@ -2542,10 +2537,10 @@ def main(
 
     unsloth_choice = '2'
     if is_unsloth_supported(hw):
-        unsloth_py = get_unsloth_python()
-        u_note = f" [Already present at {unsloth_py}]" if unsloth_py.is_file() else " [Not installed]"
-        print(f"\nBackend Engine: unsloth (HF / 4-bit source install){u_note}")
-        print("  [1] Install / upgrade from source in isolated bin/<plat>/unsloth-venv")
+        unsloth_cli = get_unsloth_cli()
+        u_note = f" [Already present at {unsloth_cli}]" if unsloth_cli.is_file() else " [Not installed]"
+        print(f"\nBackend Engine: unsloth (Unsloth Studio · GGUF + OpenAI/Anthropic API){u_note}")
+        print("  [1] Install / upgrade Unsloth Studio in isolated bin/<plat>/unsloth-venv")
         print("  [2] Skip (opt-in)")
         if non_interactive and 'unsloth' in requested_engines:
             unsloth_choice = '1'
@@ -2624,7 +2619,7 @@ def main(
             failed_engines.append('llama.cpp')
 
     if unsloth_choice == '1':
-        if not install_unsloth_source(hw, upgrade=get_unsloth_python().is_file()):
+        if not install_unsloth_source(hw, upgrade=get_unsloth_cli().is_file()):
             failed_engines.append('unsloth')
 
     if strata_choice == '1':
@@ -2675,7 +2670,7 @@ def main(
     print("\n=== Configuration Database Updated (config/config.json & config/hardware.json) ===")
     print(f"  Hardware Profile : {HARDWARE_FILE}")
     print(f"  llama.cpp        : {cfg['binaries']['llama_cpp']} (ready={cfg['binaries']['llama_cpp_exists']})")
-    print(f"  unsloth          : {cfg['binaries']['unsloth_python']} (ready={cfg['binaries']['unsloth_exists']})")
+    print(f"  unsloth          : {cfg['binaries'].get('unsloth_cli', cfg['binaries'].get('unsloth_python', ''))} (ready={cfg['binaries']['unsloth_exists']})")
     print(f"  strata           : {cfg['binaries']['strata']} (ready={cfg['binaries']['strata_exists']})")
     print(f"  basalt           : {cfg['binaries']['basalt']} (ready={cfg['binaries']['basalt_exists']})")
     if is_apple_silicon() or cfg['binaries'].get('mlx_exists'):

@@ -250,22 +250,16 @@ class TestDeploymentHardening(unittest.TestCase):
         self.assertTrue(bool(captured['env'].get('STRATA_API_KEY')))
 
     def test_unsloth_launch_loopback_env_key_and_trust_remote_code_gate(self):
-        """Unsloth binds loopback-only, passes LLMCODE_ENGINE_KEY via env, and gates trust_remote_code on loopback."""
-        fake_py = self.root / 'unsloth_python.exe'
-        fake_py.write_bytes(b'MZ')
+        """Unsloth Studio defaults to loopback, enforces --disable-tools, strips --enable-tools/--secure, and isolates UNSLOTH_STUDIO_DIR."""
+        fake_cli = self.root / 'unsloth'
+        fake_cli.write_bytes(b'#!/bin/sh\n')
+        studio_dir = self.root / 'unsloth-studio'
         params = server_app.Deploy(
-            path='unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit',
+            path='unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS',
             backend='unsloth',
-            unsloth_load_in_4bit=True,
-            unsloth_dtype='bfloat16',
-            unsloth_trust_remote_code=True,
+            lan_access=False,
+            custom_flags='--enable-tools --secure -H 0.0.0.0',
         )
-        with patch.object(server_app, 'is_unsloth_supported', return_value=True), \
-             patch.object(server_app, 'get_unsloth_python', return_value=fake_py), \
-             patch.object(server_app, '_is_loopback_bind', return_value=False):
-            with self.assertRaises(server_app.HTTPException) as ctx:
-                server_app.launch_backend_process('unsloth', 'unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit', params)
-            self.assertEqual(ctx.exception.status_code, 403)
 
         fake_proc = MagicMock()
         fake_proc.pid = 42432
@@ -276,25 +270,28 @@ class TestDeploymentHardening(unittest.TestCase):
             captured['env'] = kwargs.get('env', {})
             return fake_proc
 
-        with patch.object(server_app, 'is_unsloth_supported', return_value=True), \
-             patch.object(server_app, 'get_unsloth_python', return_value=fake_py), \
-             patch.object(server_app, '_is_loopback_bind', return_value=True), \
+        with patch.object(server_app, 'get_unsloth_cli', return_value=fake_cli), \
+             patch.object(server_app, 'get_unsloth_studio_dir', return_value=studio_dir), \
              patch.object(server_app.subprocess, 'Popen', side_effect=fake_popen), \
              patch.object(server_app.time, 'sleep', return_value=None):
             try:
-                args = server_app.launch_backend_process('unsloth', 'unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit', params)
+                args = server_app.launch_backend_process('unsloth', 'unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS', params)
             finally:
                 if server_app.log_handle is not None:
                     server_app.log_handle.close()
                     server_app.log_handle = None
                 server_app.proc = None
 
+        self.assertEqual(args[0], str(fake_cli))
+        self.assertEqual(args[1], 'run')
         self.assertIn('--host', args)
         self.assertEqual(args[args.index('--host') + 1], '127.0.0.1')
-        self.assertIn('--load-in-4bit', args)
-        self.assertIn('--trust-remote-code', args)
+        self.assertIn('--disable-tools', args)
+        self.assertNotIn('--enable-tools', args)
+        self.assertNotIn('--secure', args)
         self.assertNotIn('--api-key', args)
-        self.assertTrue(bool(captured['env'].get('LLMCODE_ENGINE_KEY')))
+        self.assertEqual(captured['env'].get('UNSLOTH_STUDIO_DIR'), str(studio_dir))
+        self.assertEqual(captured['env'].get('UNSLOTH_DISABLE_TOOLS'), '1')
 
     def test_basalt_launch_loopback_config_and_ada_selection(self):
         """Basalt validates .basalt packs, binds loopback without --api-key in argv, and detects Ada GPUs."""

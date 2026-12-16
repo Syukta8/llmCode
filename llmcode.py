@@ -38,6 +38,8 @@ from src.common.paths import (
     build_binary_env,
     get_llama_server_binary,
     get_mlx_python,
+    get_unsloth_cli,
+    get_unsloth_studio_dir,
     is_apple_silicon,
     is_blackwell_gpu,
     sync_config,
@@ -614,11 +616,156 @@ def _serve_mlx(args):
     return 0
 
 
+def _is_valid_hf_gguf_ref(ref: str) -> bool:
+    """Validates Hugging Face GGUF refs (`org/repo` or `org/repo:QUANT`) while blocking traversal."""
+    raw = (ref or '').strip()
+    if not re.fullmatch(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*(?::[a-zA-Z0-9_.-]+)?$', raw):
+        return False
+    repo_part = raw.split(':', 1)[0]
+    if ':' in raw and '..' in raw.split(':', 1)[1]:
+        return False
+    return _is_valid_hf_repo(repo_part)
+
+
+def _serve_unsloth(args):
+    """Serve a local GGUF or HF GGUF ref via Unsloth Studio CLI (`unsloth run`), capturing its API key."""
+    unsloth_cli = get_unsloth_cli()
+    if not unsloth_cli.is_file():
+        print(f"Error: Unsloth Studio CLI not found at {unsloth_cli}. Run setup with --engines unsloth first.")
+        return 1
+
+    host = getattr(args, 'host', '127.0.0.1') or '127.0.0.1'
+    port = int(getattr(args, 'port', 8080) or 8080)
+    if host not in ('127.0.0.1', 'localhost', '::1'):
+        print(f"Notice: Binding Unsloth Studio server to '{host}' (LAN accessible, API key enforced, --disable-tools).")
+
+    ggufs = [
+        p for p in sorted(MODEL_DIR.rglob('*.gguf'))
+        if 'mmproj' not in p.name.lower()
+        and not p.name.lower().startswith('dspark-')
+        and not _is_ple_sidecar_name(p.name)
+        and not _is_split_shard_extra(p.name)
+        and not _is_mtp_sidecar_file(p.name)
+    ]
+    model_ref = None
+    if args.model:
+        raw = args.model.strip()
+        cand = Path(raw).expanduser()
+        if cand.is_file() and cand.suffix.lower() == '.gguf':
+            model_ref = str(cand.resolve())
+        if not model_ref:
+            for p in ggufs:
+                if raw.lower() in p.name.lower():
+                    model_ref = str(p)
+                    break
+        if not model_ref and _is_valid_hf_gguf_ref(raw):
+            model_ref = raw
+    if not model_ref:
+        if not ggufs:
+            print("No GGUF models found in models/. Run 'python llmcode.py download 7b' or pass an HF GGUF ref (org/repo:QUANT).")
+            return 1
+        model_ref = str(ggufs[0])
+
+    print(f"Serving via Unsloth Studio: {model_ref}")
+    print(f"Host: {host} | Port: {port} | Tools: disabled (--disable-tools)")
+
+    cmd = [
+        str(unsloth_cli),
+        'run',
+        '--model', model_ref,
+        '--host', host,
+        '--port', str(port),
+        '--disable-tools',
+        '--temp', str(args.temp),
+        '--top-p', str(args.top_p),
+        '--top-k', str(args.top_k),
+        '--min-p', str(args.min_p),
+        '--repeat-penalty', str(args.repeat_penalty),
+    ]
+    raw_extra = _parse_safe_custom_flags(args.custom_flags or '')
+    cmd.extend(raw_extra)
+
+    studio_dir = get_unsloth_studio_dir()
+    studio_dir.mkdir(parents=True, exist_ok=True)
+    env = build_binary_env(unsloth_cli)
+    env['UNSLOTH_STUDIO_DIR'] = str(studio_dir)
+    env['UNSLOTH_DISABLE_TOOLS'] = '1'
+    env['PYTHONUNBUFFERED'] = '1'
+
+    key_re = re.compile(r'\bsk-unsloth-[A-Za-z0-9_-]{8,}\b')
+    from src.common.process import kill_process_tree
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(unsloth_cli.resolve().parent),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        register_role_pid('engine', proc.pid, exe=str(unsloth_cli), port=port, host=host)
+        captured_key = None
+        try:
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+                    if not captured_key:
+                        m = key_re.search(line)
+                        if m:
+                            captured_key = m.group(0)
+                            write_secret(API_KEY_FILE, captured_key)
+                            write_secret(
+                                AGENT_ENV_FILE,
+                                f"OPENAI_API_KEY={captured_key}\n"
+                                f"OPENAI_API_BASE=http://127.0.0.1:{port}/v1\n"
+                                f"UNSLOTH_API_KEY={captured_key}\n"
+                                f"UNSLOTH_STUDIO_AUTH_TOKEN={captured_key}\n"
+                                f"OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1\n",
+                            )
+                            print(f"[llmCode] Captured Unsloth Studio API key -> {API_KEY_FILE}")
+            proc.wait()
+        except KeyboardInterrupt:
+            print("\nServer stopped.")
+            if proc.poll() is None:
+                kill_process_tree(proc.pid)
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+        return 0
+    finally:
+        clear_role_pid('engine')
+        for secret_f in (API_KEY_FILE, AGENT_ENV_FILE):
+            try:
+                secret_f.unlink(missing_ok=True)
+            except Exception:
+                pass
+        try:
+            from src.common.endpoint import stop_litellm_proxy
+            stop_litellm_proxy()
+        except Exception:
+            pass
+        if not role_running('dash'):
+            try:
+                from src.common.harness_config import revert_harness_configs
+                changed = revert_harness_configs(Path.home())
+                if changed:
+                    print(f"Reverted harness configs: {', '.join(changed)}")
+            except Exception as exc:
+                print(f"Warning: harness config revert failed: {exc}")
+
+
 def cmd_serve(args):
-    """Serve a local GGUF model via llama-server or MLX model via mlx_lm.server."""
+    """Serve a local GGUF model via llama-server, Unsloth Studio, or MLX via mlx_lm.server."""
     sync_config()
-    if getattr(args, 'backend', 'llama.cpp') == 'mlx':
+    be = getattr(args, 'backend', 'llama.cpp')
+    if be == 'mlx':
         return _serve_mlx(args)
+    if be == 'unsloth':
+        return _serve_unsloth(args)
     llama_bin = get_llama_server_binary()
     if not llama_bin.is_file():
         print(f"Error: llama-server binary not found at {llama_bin}. Run setup first.")

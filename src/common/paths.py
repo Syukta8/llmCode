@@ -136,8 +136,13 @@ def get_mlx_venv_dir() -> Path:
 
 
 def get_unsloth_venv_dir() -> Path:
-    """Returns the dedicated virtualenv directory for unsloth under bin/<platform>/unsloth-venv."""
+    """Returns the dedicated virtualenv directory for Unsloth Studio under bin/<platform>/unsloth-venv."""
     return BIN_DIR / get_platform_name() / 'unsloth-venv'
+
+
+def get_unsloth_studio_dir() -> Path:
+    """Returns the repo-isolated Unsloth Studio state/auth directory under bin/<platform>/unsloth-studio."""
+    return BIN_DIR / get_platform_name() / 'unsloth-studio'
 
 
 def get_strata_dir() -> Path:
@@ -165,16 +170,8 @@ def get_basalt_convert_script() -> Path:
 
 
 def is_unsloth_supported(hw: Optional[Dict[str, Any]] = None) -> bool:
-    """Returns True on Windows/Linux with NVIDIA CUDA, AMD ROCm, or Intel XPU GPU (False on macOS/CPU-only)."""
-    if sys.platform == 'darwin':
-        return False
-    profile = hw if hw is not None else load_hardware()
-    gpu = profile.get('gpu', {}) if isinstance(profile, dict) else {}
-    accel = str(gpu.get('acceleration', '')).lower()
-    if accel in ('cuda', 'rocm', 'xpu'):
-        return True
-    name = str(gpu.get('name', '')).lower()
-    return any(tok in name for tok in ('nvidia', 'geforce', 'rtx', 'quadro', 'tesla', 'radeon', 'arc '))
+    """Returns True on all platforms (Windows/Linux/macOS, GPU or CPU) since Unsloth Studio wraps llama-server."""
+    return True
 
 
 # Basalt kernels target Ampere/Ada/Hopper/Blackwell only; older archs fail to compile or run.
@@ -401,6 +398,30 @@ def _discover_llama_server() -> Path:
     return candidates[0]
 
 
+def _discover_unsloth_cli() -> Path:
+    """Discovers the `unsloth` CLI executable inside the isolated bin/<plat>/unsloth-venv."""
+    env_bin = os.environ.get('UNSLOTH_CLI_BIN')
+    if env_bin:
+        p = Path(env_bin).expanduser().resolve()
+        if p.is_file():
+            return p
+
+    venv_dir = get_unsloth_venv_dir()
+    if os.name == 'nt':
+        candidates = [
+            venv_dir / 'Scripts' / 'unsloth.exe',
+            venv_dir / 'Scripts' / 'unsloth',
+        ]
+    else:
+        candidates = [
+            venv_dir / 'bin' / 'unsloth',
+        ]
+    for c in candidates:
+        if c.is_file():
+            return c.resolve()
+    return candidates[0]
+
+
 def _discover_unsloth_python() -> Path:
     """Discovers the Python interpreter inside the dedicated unsloth venv (bin/<plat>/unsloth-venv)."""
     env_bin = os.environ.get('UNSLOTH_PYTHON_BIN')
@@ -613,6 +634,7 @@ def _coerce_legacy_settings(settings: Dict[str, Any]) -> None:
 def _default_config() -> Dict[str, Any]:
     """Returns default schema for config/config.json, tuned by config/hardware.json if present."""
     llama_bin = _discover_llama_server()
+    unsloth_cli = _discover_unsloth_cli()
     unsloth_py = _discover_unsloth_python()
     strata_bin = _discover_strata_binary()
     strata_srv = get_strata_server_script()
@@ -637,8 +659,9 @@ def _default_config() -> Dict[str, Any]:
         'binaries': {
             'llama_cpp': str(llama_bin),
             'llama_cpp_exists': llama_bin.is_file(),
+            'unsloth_cli': str(unsloth_cli),
             'unsloth_python': str(unsloth_py),
-            'unsloth_exists': unsloth_py.is_file(),
+            'unsloth_exists': unsloth_cli.is_file(),
             'strata': str(strata_bin),
             'strata_server': str(strata_srv),
             'strata_exists': strata_srv.is_file() and strata_bin.is_file(),
@@ -758,6 +781,7 @@ def sync_config(apply_hardware_defaults: bool = False) -> Dict[str, Any]:
             return disc
 
         llama_bin = _resolve_or_discover(cfg['binaries'].get('llama_cpp', ''), _discover_llama_server)
+        unsloth_cli = _resolve_or_discover(cfg['binaries'].get('unsloth_cli', ''), _discover_unsloth_cli)
         unsloth_py = _resolve_or_discover(cfg['binaries'].get('unsloth_python', ''), _discover_unsloth_python)
         strata_bin = _resolve_or_discover(cfg['binaries'].get('strata', ''), _discover_strata_binary)
         strata_srv = get_strata_server_script()
@@ -767,8 +791,9 @@ def sync_config(apply_hardware_defaults: bool = False) -> Dict[str, Any]:
         cfg['binaries'] = {
             'llama_cpp': str(llama_bin),
             'llama_cpp_exists': llama_bin.is_file(),
+            'unsloth_cli': str(unsloth_cli),
             'unsloth_python': str(unsloth_py),
-            'unsloth_exists': unsloth_py.is_file(),
+            'unsloth_exists': unsloth_cli.is_file(),
             'strata': str(strata_bin),
             'strata_server': str(strata_srv),
             'strata_exists': strata_srv.is_file() and strata_bin.is_file(),
@@ -802,9 +827,9 @@ def sync_config(apply_hardware_defaults: bool = False) -> Dict[str, Any]:
         if not cur_alias or cur_alias == 'local-qwen':
             cfg['settings']['last_alias'] = get_standard_alias(backend)
 
-        # Heal last_model_path if repo moved or file/dir missing (preserve HF repo IDs like org/repo)
+        # Heal last_model_path if repo moved or file/dir missing (preserve HF repo IDs like org/repo or org/repo:QUANT)
         last_model = cfg['settings'].get('last_model_path', '')
-        if last_model and not re.fullmatch(r'[\w.-]+/[\w.-]+', last_model):
+        if last_model and not re.fullmatch(r'[\w.-]+/[\w.-]+(?::[\w.-]+)?', last_model):
             lm_path = Path(last_model)
             if not lm_path.exists() and old_root and last_model.startswith(old_root):
                 rel = last_model[len(old_root):].lstrip('/\\')
@@ -848,6 +873,15 @@ def get_llama_server_binary() -> Path:
     if stored and Path(stored).is_file():
         return Path(stored).resolve()
     return _discover_llama_server()
+
+
+def get_unsloth_cli() -> Path:
+    """Resolves the `unsloth` CLI executable inside bin/<platform>/unsloth-venv via config database."""
+    cfg = load_config()
+    stored = cfg.get('binaries', {}).get('unsloth_cli', '')
+    if stored and Path(stored).is_file():
+        return Path(stored).resolve()
+    return _discover_unsloth_cli()
 
 
 def get_unsloth_python() -> Path:

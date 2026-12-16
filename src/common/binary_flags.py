@@ -57,12 +57,13 @@ def get_binary_supported_flags(bin_path: Path) -> Set[str]:
 # expanded set (--path/--media-path/--models-*/--config/--export*/--remotetunnel/--savedatafile/
 # --adminpassword/--ssl*).
 FORBIDDEN_CUSTOM_FLAGS = {
-    '--host', '-h', '--port', '--api-key', '--api-key-file',
+    '--host', '-h', '-H', '--port', '--api-key', '--api-key-file',
     '--password', '--log-file', '--slot-save-path',
     '--path', '--media-path', '--models-dir', '--models-preset',
     '--config', '--exportconfig', '--exporttemplate',
     '--remotetunnel', '--savedatafile', '--adminpassword',
     '--ssl', '--ssl-key-file', '--ssl-cert-file',
+    '--enable-tools', '--secure',
 }
 
 

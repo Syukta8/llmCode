@@ -38,7 +38,9 @@ from src.common.paths import (
     get_standard_alias,
     get_strata_binary,
     get_strata_server_script,
+    get_unsloth_cli,
     get_unsloth_python,
+    get_unsloth_studio_dir,
     is_apple_silicon,
     is_basalt_supported,
     is_blackwell_gpu,
@@ -479,18 +481,88 @@ def load_settings():
 
 _current_api_key: Optional[str] = None
 _key_rotated_at: Optional[str] = None
+_unsloth_log_offset: int = 0
+
+UNSLOTH_API_KEY_RE = re.compile(r'\bsk-unsloth-[A-Za-z0-9_-]{8,}\b')
+
+
+def set_active_api_key(key: str) -> str:
+    """Persists an active session API key (rotated or engine-minted) into config/api_key and config/agent.env."""
+    global _current_api_key, _key_rotated_at
+    clean = (key or '').strip()
+    if not clean:
+        return ''
+    write_secret(API_KEY_FILE, clean)
+    agent_env_content = (
+        f"OPENAI_API_KEY={clean}\n"
+        f"OPENAI_API_BASE=http://127.0.0.1:{PORT}/v1\n"
+        f"UNSLOTH_API_KEY={clean}\n"
+        f"UNSLOTH_STUDIO_AUTH_TOKEN={clean}\n"
+        f"OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1\n"
+    )
+    write_secret(AGENT_ENV_FILE, agent_env_content)
+    _current_api_key = clean
+    _key_rotated_at = datetime.now().isoformat(timespec='seconds')
+    return clean
 
 
 def rotate_api_key() -> str:
     """Generates a fresh random API key on each deploy and saves to restricted config/api_key and config/agent.env."""
-    global _current_api_key, _key_rotated_at
-    key = f"sk-{secrets.token_urlsafe(32)}"
-    write_secret(API_KEY_FILE, key)
-    agent_env_content = f"OPENAI_API_KEY={key}\nOPENAI_API_BASE=http://127.0.0.1:{PORT}/v1\nOPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1\n"
-    write_secret(AGENT_ENV_FILE, agent_env_content)
-    _current_api_key = key
-    _key_rotated_at = datetime.now().isoformat(timespec='seconds')
-    return key
+    return set_active_api_key(f"sk-{secrets.token_urlsafe(32)}")
+
+
+def discover_unsloth_studio_key(log_offset: int = 0, studio_dir: Optional[Path] = None) -> Optional[str]:
+    """Extracts Unsloth Studio's minted `sk-unsloth-...` key from server log output or Studio's auth directory."""
+    if LOG_FILE.is_file():
+        try:
+            with open(LOG_FILE, 'rb') as fh:
+                if log_offset > 0:
+                    fh.seek(log_offset)
+                chunk = fh.read(512_000).decode('utf-8', errors='replace')
+            matches = UNSLOTH_API_KEY_RE.findall(chunk)
+            if matches:
+                return matches[-1]
+        except Exception:
+            pass
+
+    auth_dirs: List[Path] = []
+    if studio_dir is not None:
+        auth_dirs.append(Path(studio_dir) / 'auth')
+    else:
+        auth_dirs.append(get_unsloth_studio_dir() / 'auth')
+    home_auth = Path.home() / '.unsloth' / 'studio' / 'auth'
+    if home_auth not in auth_dirs:
+        auth_dirs.append(home_auth)
+
+    candidates: List[tuple[float, Path]] = []
+    for ad in auth_dirs:
+        if ad.is_dir():
+            try:
+                for p in ad.iterdir():
+                    if p.is_file():
+                        candidates.append((p.stat().st_mtime, p))
+            except Exception:
+                pass
+    for _mtime, p in sorted(candidates, key=lambda x: x[0], reverse=True):
+        try:
+            text = p.read_text(encoding='utf-8', errors='replace')
+            matches = UNSLOTH_API_KEY_RE.findall(text)
+            if matches:
+                return matches[-1]
+        except Exception:
+            pass
+    return None
+
+
+def _try_sync_unsloth_api_key() -> Optional[str]:
+    """Captures Unsloth Studio's minted API key if available and writes it to config/api_key + config/agent.env."""
+    existing = get_current_api_key()
+    if existing:
+        return existing
+    found = discover_unsloth_studio_key(_unsloth_log_offset, get_unsloth_studio_dir())
+    if found:
+        return set_active_api_key(found)
+    return None
 
 
 def get_current_api_key() -> Optional[str]:
@@ -708,6 +780,7 @@ class SequenceRunRequest(BaseModel):
 
 
 HF_REPO_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*$')
+HF_GGUF_REF_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*(?::[a-zA-Z0-9_.-]+)?$')
 
 
 def is_valid_hf_repo(repo: str) -> bool:
@@ -717,6 +790,19 @@ def is_valid_hf_repo(repo: str) -> bool:
         return False
     org, name = raw.split('/', 1)
     return '..' not in org and '..' not in name and org not in ('.', '..') and name not in ('.', '..')
+
+
+def is_valid_hf_gguf_ref(ref: str) -> bool:
+    """Validates Hugging Face GGUF refs (`org/repo` or `org/repo:QUANT`) while blocking traversal segments."""
+    raw = (ref or '').strip()
+    if not HF_GGUF_REF_RE.fullmatch(raw):
+        return False
+    repo_part = raw.split(':', 1)[0]
+    if ':' in raw:
+        quant_part = raw.split(':', 1)[1]
+        if '..' in quant_part or quant_part in ('.', '..'):
+            return False
+    return is_valid_hf_repo(repo_part)
 
 
 def is_hf_model_dir(d: Path) -> bool:
@@ -774,9 +860,9 @@ def get_hf_dir_metadata(d: Path) -> Dict[str, Any]:
 
 
 def safe_model_path(path, backend: str = 'llama.cpp'):
-    """Validates a GGUF file, .basalt pack, or HF safetensors dir / repo ID under MODEL_DIR."""
+    """Validates a GGUF file, .basalt pack, HF GGUF ref (Unsloth Studio), or HF safetensors dir / repo ID (MLX)."""
     raw = str(path or '').strip()
-    if backend in ('mlx', 'unsloth'):
+    if backend == 'mlx':
         if is_valid_hf_repo(raw) and not Path(raw).is_absolute():
             # Allow HF repo ID passthrough unless it points to an existing local dir inside MODEL_DIR
             local_cand = (MODEL_DIR / raw).resolve()
@@ -787,8 +873,24 @@ def safe_model_path(path, backend: str = 'llama.cpp'):
         if not p.is_relative_to(MODEL_DIR) or not is_hf_model_dir(p):
             raise HTTPException(
                 400,
-                f'Choose an existing {backend} model directory (config.json + *.safetensors) under models/ or a valid Hugging Face repo ID (org/repo)',
+                'Choose an existing mlx model directory (config.json + *.safetensors) under models/ or a valid Hugging Face repo ID (org/repo)',
             )
+        return p
+    if backend == 'unsloth':
+        if is_valid_hf_gguf_ref(raw) and not Path(raw).is_absolute():
+            return raw
+        p = Path(raw).expanduser().resolve()
+        if not p.is_relative_to(MODEL_DIR) or not p.is_file() or p.suffix.lower() != '.gguf':
+            raise HTTPException(
+                400,
+                'Choose an existing GGUF under models/ or a valid Hugging Face GGUF ref (org/repo or org/repo:QUANT)',
+            )
+        low_name = p.name.lower()
+        if 'mmproj' in low_name or low_name.startswith('dspark-') or is_ple_sidecar_name(p.name) or is_mtp_sidecar_name(p.name):
+            raise HTTPException(400, f'Selected file is a sidecar, not a runnable model: {p.name}')
+        split_info = split_gguf_info(p.name)
+        if split_info and int(split_info[1]) > 1:
+            raise HTTPException(400, f'Select shard 1 of split GGUF instead of secondary shard: {p.name}')
         return p
     if backend == 'basalt':
         p = Path(raw).expanduser().resolve()
@@ -1032,9 +1134,13 @@ def status():
         running = alive()
         managed_pid = proc.pid if running else None
         active = runtime_state.get('active') if running else None
+    if running and active and active.get('backend') == 'unsloth' and not get_current_api_key():
+        _try_sync_unsloth_api_key()
     with _status_cache_lock:
         health = _status_cache['health']
         system = dict(_status_cache['system'])
+    system['api_key'] = get_current_api_key()
+    system['key_rotated_at'] = _key_rotated_at
     return {
         'managed_running': running,
         'managed_pid': managed_pid,
@@ -1043,7 +1149,7 @@ def status():
         'apple_silicon': is_apple_silicon(),
         'mlx_ready': bool(is_apple_silicon() and get_mlx_python().is_file()),
         'unsloth_supported': is_unsloth_supported(),
-        'unsloth_ready': get_unsloth_python().is_file(),
+        'unsloth_ready': get_unsloth_cli().is_file(),
         'strata_ready': bool(get_strata_server_script().is_file() and get_strata_binary().is_file()),
         'basalt_supported': is_basalt_supported(),
         'basalt_ready': get_basalt_binary().is_file(),
@@ -1548,10 +1654,10 @@ def build_context_extension_flags(backend: str, preset: str, orig_ctx: int = 0) 
 
 def launch_backend_process(backend, path, params):
     """Launch llama.cpp, unsloth, strata, basalt, or mlx on port PORT with standard alias and PID registration."""
-    global proc, log_handle
+    global proc, log_handle, _unsloth_log_offset
     sync_config()
     server_bin = get_llama_server_binary()
-    unsloth_py = get_unsloth_python()
+    unsloth_cli = get_unsloth_cli()
     strata_bin = get_strata_binary()
     strata_srv = get_strata_server_script()
     basalt_bin = get_basalt_binary()
@@ -1617,9 +1723,13 @@ def launch_backend_process(backend, path, params):
     custom_args, legacy_stripped = strip_incompatible_parallel_flags(sanitized_custom, parallel_slots)
     stripped_spec = stripped_spec or legacy_stripped
 
-    key = rotate_api_key()
     lan = bool(getattr(params, 'lan_access', False))
-    bind_host = '127.0.0.1' if backend in ('mlx', 'unsloth', 'basalt') or not lan else '0.0.0.0'
+    bind_host = '127.0.0.1' if backend in ('mlx', 'basalt') or not lan else '0.0.0.0'
+    if backend == 'unsloth':
+        clear_api_key()
+        key = ''
+    else:
+        key = rotate_api_key()
 
     if backend == 'mlx':
         if not is_apple_silicon():
@@ -1647,29 +1757,21 @@ def launch_backend_process(backend, path, params):
         args.extend(custom_args)
 
     elif backend == 'unsloth':
-        if not is_unsloth_supported():
-            raise HTTPException(400, 'Unsloth backend requires Windows/Linux with NVIDIA CUDA, AMD ROCm, or Intel XPU GPU.')
-        if not unsloth_py.is_file():
-            raise HTTPException(400, f'unsloth-venv not found at {unsloth_py}. Run setup with --engines unsloth first.')
-        if getattr(params, 'unsloth_trust_remote_code', False) and not _is_loopback_bind():
-            raise HTTPException(403, 'unsloth_trust_remote_code is disabled when dashboard is bound to non-loopback host')
-        unsloth_srv = Path(__file__).resolve().parent / 'unsloth_server.py'
-        unsloth_max_tokens = max(1, int(getattr(params, 'unsloth_max_tokens', 4096) or 4096))
-        unsloth_dtype = getattr(params, 'unsloth_dtype', 'auto') or 'auto'
+        if not unsloth_cli.is_file():
+            raise HTTPException(400, f'Unsloth Studio CLI not found at {unsloth_cli}. Run setup with --engines unsloth first.')
         args = [
-            str(unsloth_py),
-            str(unsloth_srv),
+            str(unsloth_cli),
+            'run',
             '--model', str(path),
-            '--alias', params.alias,
-            '--host', '127.0.0.1',
+            '--host', bind_host,
             '--port', str(PORT),
-            '--max-seq-length', str(effective_ctx),
-            '--dtype', unsloth_dtype,
-            '--max-tokens', str(unsloth_max_tokens),
-            '--load-in-4bit' if getattr(params, 'unsloth_load_in_4bit', True) else '--no-load-in-4bit',
+            '--disable-tools',
+            '--temp', str(params.temp),
+            '--top-p', str(params.top_p),
+            '--top-k', str(params.top_k),
+            '--min-p', str(params.min_p),
+            '--repeat-penalty', str(params.repeat_penalty),
         ]
-        if getattr(params, 'unsloth_trust_remote_code', False):
-            args.append('--trust-remote-code')
         args.extend(custom_args)
 
     elif backend == 'strata':
@@ -1814,6 +1916,8 @@ def launch_backend_process(backend, path, params):
         args.extend(custom_args)
 
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if backend == 'unsloth':
+        _unsloth_log_offset = LOG_FILE.stat().st_size if LOG_FILE.is_file() else 0
     if log_handle is not None:
         try:
             log_handle.close()
@@ -1826,11 +1930,15 @@ def launch_backend_process(backend, path, params):
     log_handle.write(f'[COMMAND] {cmd_str}\n')
     log_handle.flush()
 
-    bin_target = Path(args[1] if len(args) > 1 and args[0] in (sys.executable, str(unsloth_py)) and args[1] != '-m' else args[0]).resolve()
+    bin_target = Path(args[1] if len(args) > 1 and args[0] == sys.executable and args[1] != '-m' else args[0]).resolve()
     bin_parent = str(bin_target.parent)
     env = build_binary_env(bin_target)
     if backend == 'unsloth':
-        env['LLMCODE_ENGINE_KEY'] = key
+        studio_dir = get_unsloth_studio_dir()
+        studio_dir.mkdir(parents=True, exist_ok=True)
+        env['UNSLOTH_STUDIO_DIR'] = str(studio_dir)
+        env['UNSLOTH_DISABLE_TOOLS'] = '1'
+        env['PYTHONUNBUFFERED'] = '1'
     elif backend == 'strata':
         env['STRATA_API_KEY'] = key
 
@@ -1869,12 +1977,15 @@ def launch_backend_process(backend, path, params):
     # C1/P0-1: record engine ownership so stop paths can verify (pid, create_time) before killing.
     register_role_pid('engine', proc.pid, exe=str(args[0]), port=PORT, host=bind_host)
 
+    if backend == 'unsloth':
+        _try_sync_unsloth_api_key()
+
     display_name = path.name if isinstance(path, Path) else str(path)
     runtime_state['active'] = {
         'backend': backend,
         'name': display_name,
         'path': str(path),
-        'upstream_model': str(path) if backend in ('mlx', 'unsloth') else None,
+        'upstream_model': str(path) if backend == 'mlx' else None,
         'alias': params.alias,
         'layers': params.layers,
         'context': per_slot_ctx,
@@ -1945,7 +2056,7 @@ def _sync_harness_configs_sync(
     want_codex = 'codex' in selected or bool(agents.get('codex_installed'))
 
     proxy_port = PORT + PROXY_PORT_OFFSET
-    is_loopback_proxied = backend in ('mlx', 'unsloth', 'basalt')
+    is_loopback_proxied = backend in ('mlx', 'basalt')
 
     if want_opencode:
         oc_port = proxy_port if is_loopback_proxied else PORT
@@ -1983,9 +2094,9 @@ def _sync_external_harnesses(
     want_opencode = 'opencode' in selected or bool(cfg.get('agents', {}).get('opencode_installed'))
     want_claude = 'claude' in selected or bool(cfg.get('agents', {}).get('claude_installed'))
     want_codex = 'codex' in selected or bool(cfg.get('agents', {}).get('codex_installed'))
-    is_loopback_proxied = backend in ('mlx', 'unsloth', 'basalt')
+    is_loopback_proxied = backend in ('mlx', 'basalt')
     need_proxy = is_loopback_proxied and (lan_access or want_opencode or want_claude or want_codex)
-    if not (want_claude or want_codex or need_proxy):
+    if not (want_claude or want_codex or need_proxy or backend == 'unsloth'):
         return
 
     # Abort if a newer /api/start or /api/stop superseded this deploy before we began.
@@ -2010,9 +2121,25 @@ def _sync_external_harnesses(
                     append_log(f'[harness-sync] Revert after engine failure failed: {exc}')
         return
 
+    if backend == 'unsloth':
+        # Capture Unsloth Studio's minted sk-unsloth-... key into config/api_key + config/agent.env.
+        deadline = time.time() + 10.0
+        while not key and time.time() < deadline:
+            with lock:
+                if deploy_gen is not None and _deploy_generation != deploy_gen:
+                    return
+            found = _try_sync_unsloth_api_key()
+            if found:
+                key = found
+                append_log('[harness-sync] Captured Unsloth Studio API key into config/api_key and config/agent.env.')
+                break
+            time.sleep(0.25)
+        if not (want_claude or want_codex or need_proxy):
+            return
+
     proxy_url: Optional[str] = None
     proxy_failed = False
-    if want_claude or backend != 'llama.cpp' or need_proxy:
+    if want_claude or backend not in ('llama.cpp', 'unsloth') or need_proxy:
         try:
             with lock:
                 if deploy_gen is not None and _deploy_generation != deploy_gen:
@@ -2024,7 +2151,7 @@ def _sync_external_harnesses(
                     PORT,
                     alias,
                     key,
-                    upstream_model=upstream_model if backend in ('mlx', 'unsloth') else None,
+                    upstream_model=upstream_model if backend == 'mlx' else None,
                     bind_host=proxy_bind,
                 )
             else:
