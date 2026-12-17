@@ -669,18 +669,23 @@ def _serve_unsloth(args):
     print(f"Serving via Unsloth Studio: {model_ref}")
     print(f"Host: {host} | Port: {port} | Tools: disabled (--disable-tools)")
 
+    parallel_slots = max(1, int(getattr(args, 'parallel', 1) or 1))
+    effective_ctx = int(getattr(args, 'context', 8192) or 8192) * parallel_slots
     cmd = [
         str(unsloth_cli),
         'run',
         '--model', model_ref,
         '--host', host,
         '--port', str(port),
+        '--api-only',
         '--disable-tools',
-        '--temp', str(args.temp),
+        '--max-seq-length', str(effective_ctx),
+        '--parallel', str(parallel_slots),
+        '--temperature', str(args.temp),
         '--top-p', str(args.top_p),
         '--top-k', str(args.top_k),
         '--min-p', str(args.min_p),
-        '--repeat-penalty', str(args.repeat_penalty),
+        '--repetition-penalty', str(args.repeat_penalty),
     ]
     raw_extra = _parse_safe_custom_flags(args.custom_flags or '')
     cmd.extend(raw_extra)
@@ -715,6 +720,16 @@ def _serve_unsloth(args):
                     sys.stdout.flush()
                     if not captured_key:
                         m = key_re.search(line)
+                        if not m:
+                            auth_dir = studio_dir / 'auth'
+                            if auth_dir.is_dir():
+                                for kf in sorted(auth_dir.glob('.cli_api_key*'), key=lambda p: p.stat().st_mtime, reverse=True):
+                                    try:
+                                        m = key_re.search(kf.read_text(encoding='utf-8', errors='replace'))
+                                        if m:
+                                            break
+                                    except Exception:
+                                        pass
                         if m:
                             captured_key = m.group(0)
                             write_secret(API_KEY_FILE, captured_key)

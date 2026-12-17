@@ -312,11 +312,13 @@ def _wait_engine_ready(proc_ref, deploy_gen: Optional[int] = None, timeout: floa
                 return False
         except Exception:
             return False
-        try:
-            with urllib.request.urlopen(f'http://127.0.0.1:{PORT}/health', timeout=2):
-                return True
-        except Exception:
-            time.sleep(0.5)
+        for health_path in ('/health', '/api/health'):
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{PORT}{health_path}', timeout=2):
+                    return True
+            except Exception:
+                continue
+        time.sleep(0.5)
     return False
 
 
@@ -534,16 +536,21 @@ def discover_unsloth_studio_key(log_offset: int = 0, studio_dir: Optional[Path] 
     if home_auth not in auth_dirs:
         auth_dirs.append(home_auth)
 
-    candidates: List[tuple[float, Path]] = []
+    candidates: List[tuple[int, float, Path]] = []
     for ad in auth_dirs:
         if ad.is_dir():
             try:
                 for p in ad.iterdir():
-                    if p.is_file():
-                        candidates.append((p.stat().st_mtime, p))
+                    if not p.is_file():
+                        continue
+                    # Skip internal llama-server key files; prioritize Studio's .cli_api_key_* files.
+                    if p.name.startswith('llama_api_key'):
+                        continue
+                    prio = 1 if p.name.startswith('.cli_api_key') else 0
+                    candidates.append((prio, p.stat().st_mtime, p))
             except Exception:
                 pass
-    for _mtime, p in sorted(candidates, key=lambda x: x[0], reverse=True):
+    for _prio, _mtime, p in sorted(candidates, key=lambda x: (x[0], x[1]), reverse=True):
         try:
             text = p.read_text(encoding='utf-8', errors='replace')
             matches = UNSLOTH_API_KEY_RE.findall(text)
@@ -922,16 +929,13 @@ def http_json(url, timeout=8):
 def server_health():
     curr_key = get_current_api_key()
     headers = {'Authorization': f'Bearer {curr_key}'} if curr_key else {}
-    try:
-        with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{PORT}/health', headers=headers), timeout=2) as r:
-            return json.loads(r.read(3_000_000))
-    except Exception:
-        pass
-    try:
-        with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{PORT}/v1/models', headers=headers), timeout=2) as r:
-            return json.loads(r.read(3_000_000))
-    except Exception:
-        return None
+    for path in ('/health', '/api/health', '/v1/models'):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{PORT}{path}', headers=headers), timeout=2) as r:
+                return json.loads(r.read(3_000_000))
+        except Exception:
+            continue
+    return None
 
 
 def system_status():
@@ -1765,12 +1769,15 @@ def launch_backend_process(backend, path, params):
             '--model', str(path),
             '--host', bind_host,
             '--port', str(PORT),
+            '--api-only',
             '--disable-tools',
-            '--temp', str(params.temp),
+            '--max-seq-length', str(effective_ctx),
+            '--parallel', str(parallel_slots),
+            '--temperature', str(params.temp),
             '--top-p', str(params.top_p),
             '--top-k', str(params.top_k),
             '--min-p', str(params.min_p),
-            '--repeat-penalty', str(params.repeat_penalty),
+            '--repetition-penalty', str(params.repeat_penalty),
         ]
         args.extend(custom_args)
 
