@@ -2074,8 +2074,9 @@ def _sync_harness_configs_sync(
             print(f'[harness-sync] OpenCode config sync failed: {exc}', flush=True)
 
     if want_claude:
+        claude_port = PORT if backend == 'unsloth' else proxy_port
         try:
-            write_claude_settings(HOME, f'http://127.0.0.1:{proxy_port}', alias, context=context, update_global=True)
+            write_claude_settings(HOME, f'http://127.0.0.1:{claude_port}', alias, context=context, update_global=True)
         except Exception as exc:
             print(f'[harness-sync] Claude settings sync failed: {exc}', flush=True)
 
@@ -2147,7 +2148,9 @@ def _sync_external_harnesses(
 
     proxy_url: Optional[str] = None
     proxy_failed = False
-    if want_claude or backend not in ('llama.cpp', 'unsloth') or need_proxy:
+    # Unsloth Studio natively serves Anthropic /v1/messages on PORT; skip LiteLLM proxy.
+    claude_direct = backend == 'unsloth'
+    if (want_claude and not claude_direct) or backend not in ('llama.cpp', 'unsloth') or need_proxy:
         try:
             with lock:
                 if deploy_gen is not None and _deploy_generation != deploy_gen:
@@ -2178,12 +2181,12 @@ def _sync_external_harnesses(
                 stop_litellm_proxy()
                 return
 
-    if proxy_failed or (want_claude and not proxy_url):
+    if proxy_failed or (want_claude and not claude_direct and not proxy_url):
         with lock:
             superseded = deploy_gen is not None and _deploy_generation != deploy_gen
         if not superseded:
             revert_targets = []
-            if want_claude:
+            if want_claude and not claude_direct:
                 revert_targets.append('claude')
             if want_codex and is_loopback_proxied:
                 revert_targets.append('codex')
@@ -2193,15 +2196,16 @@ def _sync_external_harnesses(
                 except Exception as exc:
                     append_log(f'[harness-sync] Revert after proxy failure failed: {exc}')
 
-    if want_claude and proxy_url:
+    claude_target_url = f'http://127.0.0.1:{PORT}' if claude_direct else proxy_url
+    if want_claude and claude_target_url:
         with lock:
             stale = deploy_gen is not None and _deploy_generation != deploy_gen
         if stale:
             append_log('[harness-sync] Aborted: deploy superseded before Claude config write.')
             return
         try:
-            # Direct merge into ~/.claude/settings.json; confirms/updates against live proxy URL.
-            write_claude_settings(HOME, proxy_url, alias, context=context, update_global=True)
+            # Direct merge into ~/.claude/settings.json; confirms/updates against live endpoint URL.
+            write_claude_settings(HOME, claude_target_url, alias, context=context, update_global=True)
         except Exception as exc:
             print(f'[harness-sync] Claude settings sync failed: {exc}', flush=True)
 

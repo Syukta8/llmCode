@@ -52,6 +52,7 @@ def claude_env(base_url: str, alias: str) -> Dict[str, str]:
         'ANTHROPIC_DEFAULT_SONNET_MODEL': alias,
         'ANTHROPIC_DEFAULT_HAIKU_MODEL': alias,
         'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1',
+        'CLAUDE_CODE_ATTRIBUTION_HEADER': '0',
         'DISABLE_TELEMETRY': '1',
         'ENABLE_TOOL_SEARCH': 'false',
         'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS': '1',
