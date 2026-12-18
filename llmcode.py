@@ -441,6 +441,34 @@ def cmd_download(args):
         return _download_mlx_snapshot(repo, dest_dir)
 
     repo, filename = MODELS.get(args.model.lower(), (args.repo, args.filename))
+    if fmt in ('strata', 'basalt') and not repo and _is_valid_hf_repo(args.model or ''):
+        repo = args.model.strip()
+    if fmt in ('strata', 'basalt') and repo and not filename:
+        # Discover available .strata / .basalt files in the HF repo so CLI users can pick or auto-select.
+        try:
+            tree_url = f"https://huggingface.co/api/models/{repo}/tree/main?recursive=true&expand=false"
+            req = urllib.request.Request(tree_url, headers={'User-Agent': 'llmCode/1.0'})
+            with urllib.request.urlopen(req, timeout=20, context=get_ssl_context()) as resp:
+                tree = json.loads(resp.read(4_000_000))
+            exts = ('.basalt',) if fmt == 'basalt' else ('.strata', '.gguf')
+            candidates = [
+                f.get('path', '') for f in tree
+                if f.get('type', 'file') == 'file' and f.get('path', '').lower().endswith(exts)
+                and not re.search(r'(?:^|[-_.])(vision|mtp)(?:[-_.]|$)', Path(f.get('path', '')).stem.lower())
+            ]
+            if len(candidates) == 1:
+                filename = candidates[0]
+            elif candidates:
+                print(f"Multiple {fmt} files in {repo}; pass --filename <file>:")
+                for c in candidates:
+                    print(f"  - {c}")
+                return 1
+            else:
+                print(f"No {fmt} model files found in {repo}.")
+                return 1
+        except Exception as e:
+            print(f"Error listing {fmt} files in {repo}: {e}")
+            return 1
     if not repo or not filename:
         print(f"Unknown preset '{args.model}'. Choose from: 4b, 7b, 14b, or pass --repo and --filename.")
         return 1
@@ -1274,11 +1302,11 @@ def main():
     p_check.set_defaults(func=cmd_check_update)
 
     # download
-    p_dl = subparsers.add_parser("download", help="Download GGUF or MLX model")
+    p_dl = subparsers.add_parser("download", help="Download GGUF, MLX, Strata, or Basalt model")
     p_dl.add_argument("model", nargs="?", default="7b", help="Preset: 4b, 7b, 14b, or HF repo ID")
     p_dl.add_argument("--repo", default="", help="Hugging Face repo ID")
-    p_dl.add_argument("--filename", default="", help="GGUF filename")
-    p_dl.add_argument("--format", default="auto", choices=["auto", "gguf", "mlx", "hf"], help="Model format (auto, gguf, mlx, hf)")
+    p_dl.add_argument("--filename", default="", help="Model filename (.gguf, .strata, or .basalt)")
+    p_dl.add_argument("--format", default="auto", choices=["auto", "gguf", "mlx", "hf", "strata", "basalt"], help="Model format (auto, gguf, mlx, hf, strata, basalt)")
     p_dl.set_defaults(func=cmd_download)
 
     # serve

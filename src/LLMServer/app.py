@@ -701,7 +701,7 @@ class BasaltConvertRequest(BaseModel):
 class Download(BaseModel):
     repo: str
     filename: str = ''
-    format: str = Field(default='gguf', pattern=r'^(gguf|mlx)$')
+    format: str = Field(default='gguf', pattern=r'^(gguf|mlx|strata|basalt)$')
 
 
 class RAGIndexRequest(BaseModel):
@@ -866,6 +866,14 @@ def get_hf_dir_metadata(d: Path) -> Dict[str, Any]:
     return meta
 
 
+def is_strata_sidecar_name(name: str) -> bool:
+    """Returns True for Strata vision/MTP sidecar packs that cannot run as standalone primary models."""
+    low = (name or '').lower()
+    if not low.endswith('.strata'):
+        return False
+    return bool(re.search(r'(?:^|[-_.])(vision|mtp)(?:[-_.]|$)', low[:-7]))
+
+
 def safe_model_path(path, backend: str = 'llama.cpp'):
     """Validates a GGUF file, .basalt pack, HF GGUF ref (Unsloth Studio), or HF safetensors dir / repo ID (MLX)."""
     raw = str(path or '').strip()
@@ -903,6 +911,24 @@ def safe_model_path(path, backend: str = 'llama.cpp'):
         p = Path(raw).expanduser().resolve()
         if not p.is_relative_to(MODEL_DIR) or not p.exists() or p.suffix.lower() != '.basalt':
             raise HTTPException(400, 'Choose an existing .basalt model pack from the configured model directory')
+        return p
+    if backend == 'strata':
+        p = Path(raw).expanduser().resolve()
+        if not p.is_relative_to(MODEL_DIR) or not p.exists():
+            raise HTTPException(400, 'Choose an existing .strata pack or .gguf model from the configured model directory')
+        ext = p.suffix.lower()
+        if ext == '.strata':
+            if is_strata_sidecar_name(p.name):
+                raise HTTPException(400, f'Selected file is a Strata sidecar, not a runnable model: {p.name}')
+            return p
+        if ext != '.gguf' or not p.is_file():
+            raise HTTPException(400, 'Choose an existing .strata pack or .gguf model from the configured model directory')
+        low_name = p.name.lower()
+        if 'mmproj' in low_name or low_name.startswith('dspark-') or is_ple_sidecar_name(p.name) or is_mtp_sidecar_name(p.name):
+            raise HTTPException(400, f'Selected file is a sidecar, not a runnable model: {p.name}')
+        split_info = split_gguf_info(p.name)
+        if split_info and int(split_info[1]) > 1:
+            raise HTTPException(400, f'Select shard 1 of split GGUF instead of secondary shard: {p.name}')
         return p
     p = Path(raw).expanduser().resolve()
     if not p.is_relative_to(MODEL_DIR) or not p.is_file() or p.suffix.lower() != '.gguf':
@@ -1543,7 +1569,7 @@ def models():
                     'sibling_mmproj': None,
                     'sibling_dspark': None,
                 })
-        # Discover converted .basalt model packs (files or directories)
+        # Discover converted or downloaded .basalt model packs (files or directories)
         for bp in sorted(MODEL_DIR.rglob('*.basalt')):
             if len(found) >= 500:
                 break
@@ -1568,6 +1594,49 @@ def models():
                 'dspark': False,
                 'split_shard': False,
                 'mtp_sidecar': False,
+                'architecture': '',
+                'context_length': 0,
+                'nextn_predict_layers': 0,
+                'block_count': 0,
+                'head_count_kv': 0,
+                'key_length': 128,
+                'value_length': 128,
+                'full_attention_interval': 0,
+                'sliding_window': 0,
+                'full_attention_layers': 0,
+                'swa_layers': 0,
+                'loop_count': 0,
+                'sibling_mmproj': None,
+                'sibling_dspark': None,
+            })
+        # Discover downloaded .strata model packs (files or directories)
+        for sp in sorted(MODEL_DIR.rglob('*.strata')):
+            if len(found) >= 500:
+                break
+            if any(part.startswith('.') for part in sp.relative_to(MODEL_DIR).parts):
+                continue
+            if sp.is_dir():
+                size_bytes = sum(f.stat().st_size for f in sp.rglob('*') if f.is_file())
+            elif sp.is_file():
+                size_bytes = sp.stat().st_size
+            else:
+                continue
+            st = sp.stat()
+            low_sp = sp.name.lower()
+            is_vision = bool(re.search(r'(?:^|[-_.])vision(?:[-_.]|$)', low_sp[:-7]))
+            is_mtp = bool(re.search(r'(?:^|[-_.])mtp(?:[-_.]|$)', low_sp[:-7]))
+            found.append({
+                'format': 'strata',
+                'path': str(sp),
+                'name': sp.name,
+                'relative': sp.relative_to(MODEL_DIR).as_posix(),
+                'size_gb': round(size_bytes / 1e9, 2),
+                'size_bytes': size_bytes,
+                'modified': datetime.fromtimestamp(st.st_mtime).isoformat(timespec='minutes'),
+                'mmproj': is_vision,
+                'dspark': False,
+                'split_shard': False,
+                'mtp_sidecar': is_mtp,
                 'architecture': '',
                 'context_length': 0,
                 'nextn_predict_layers': 0,
@@ -1786,8 +1855,31 @@ def launch_backend_process(backend, path, params):
             raise HTTPException(400, f'Strata server script not found at {strata_srv}. Build strata first.')
         if not strata_bin.is_file():
             raise HTTPException(400, f'Strata binary not found at {strata_bin}. Build strata first.')
+        path_obj = Path(path)
+        if path_obj.suffix.lower() == '.strata':
+            strata_args = ['--pack', str(path_obj), '--max-context', str(effective_ctx)]
+        else:
+            strata_args = ['--native', str(path_obj), '--max-context', str(effective_ctx), '--prefill', 'auto']
+        strata_args.extend(custom_args)
+        tok_dir = path_obj.parent / 'tokenizer'
+        if not (tok_dir / 'vocab.json').is_file() and path_obj.suffix.lower() == '.gguf':
+            tok_tool = strata_srv.parent.parent / 'tools' / 'strata_tokenizer.py'
+            if tok_tool.is_file():
+                try:
+                    subprocess.run(
+                        [sys.executable, str(tok_tool), '--gguf', str(path_obj), '--out', str(path_obj.parent)],
+                        capture_output=True, text=True, timeout=60, check=True, **no_window_kwargs(),
+                    )
+                except Exception as exc:
+                    append_log(f'[WARN] Strata tokenizer extraction failed: {exc}')
         runtime_cfg = {
-            'model': str(path),
+            'exe': str(strata_bin),
+            'args': strata_args,
+            'cwd': str(strata_bin.parent),
+            'model_name': params.alias,
+            'port': PORT,
+            'host': bind_host,
+            'model': str(path_obj),
             'alias': params.alias,
             'context': effective_ctx,
             'layers': params.layers,
@@ -1801,6 +1893,8 @@ def launch_backend_process(backend, path, params):
             'repeat_penalty': params.repeat_penalty,
             'extra_args': custom_args,
         }
+        if tok_dir.is_dir():
+            runtime_cfg['tokenizer'] = str(tok_dir)
         _atomic_write_json(STRATA_RUNTIME_CONFIG, runtime_cfg)
         args = [
             sys.executable,
@@ -1809,6 +1903,7 @@ def launch_backend_process(backend, path, params):
             '--config', str(STRATA_RUNTIME_CONFIG),
             '--host', bind_host,
             '--port', str(PORT),
+            '--parallel', str(parallel_slots),
         ]
 
     elif backend == 'basalt':
@@ -2312,11 +2407,26 @@ def clear_logs(source: str = 'engine'):
 @app.get('/api/hf/search')
 def hf_search(q: str = 'Qwen3.5', limit: int = 20, format: str = 'gguf'):
     limit = max(1, min(limit, 50))
-    hf_filter = 'mlx' if format == 'mlx' else 'gguf'
-    query = urllib.parse.urlencode({'search': q, 'limit': limit, 'sort': 'downloads', 'direction': -1, 'filter': hf_filter})
+    fmt = (format or 'gguf').strip().lower()
+    if fmt not in ('gguf', 'mlx', 'strata', 'basalt'):
+        fmt = 'gguf'
+    params: Dict[str, Any] = {'limit': limit, 'sort': 'downloads', 'direction': -1}
+    raw_q = (q or '').strip()
+    if fmt in ('gguf', 'mlx'):
+        params['search'] = raw_q
+        params['filter'] = fmt
+    else:
+        # HF API has no official library tag for strata/basalt; use keyword search covering official & community repos.
+        if not raw_q:
+            params['search'] = fmt
+        elif fmt not in raw_q.lower():
+            params['search'] = f'{raw_q} {fmt}'
+        else:
+            params['search'] = raw_q
+    query = urllib.parse.urlencode(params)
     try:
         result = http_json('https://huggingface.co/api/models?' + query, timeout=14)
-        return {'models': [{'id': r.get('id'), 'downloads': r.get('downloads', 0), 'likes': r.get('likes', 0), 'private': r.get('private', False), 'gated': r.get('gated', False)} for r in result], 'format': hf_filter}
+        return {'models': [{'id': r.get('id'), 'downloads': r.get('downloads', 0), 'likes': r.get('likes', 0), 'private': r.get('private', False), 'gated': r.get('gated', False)} for r in result], 'format': fmt}
     except Exception as e:
         raise HTTPException(502, f'Hugging Face query failed: {e}')
 
@@ -2331,13 +2441,28 @@ def _is_mlx_snapshot_file(rel_path: str) -> bool:
     ))
 
 
+def _is_strata_companion_file(rel_path: str, size_bytes: int) -> bool:
+    """Returns True for lightweight tokenizer/config companion files inside a Strata HF repository."""
+    if size_bytes > 50_000_000:
+        return False
+    low = rel_path.lower()
+    if low.startswith('.') or '/.' in low or low.endswith(('.md', '.gitattributes', '.svg', '.png', '.jpg')):
+        return False
+    return low.startswith('tokenizer/') or low in (
+        'tokenizer.json', 'tokenizer_config.json', 'generation_config.json', 'chat_template.jinja', 'tiktoken.model',
+    )
+
+
 @app.get('/api/hf/files')
 def hf_files(repo: str, format: str = 'gguf'):
     if not is_valid_hf_repo(repo):
         raise HTTPException(400, 'Invalid repo id')
+    fmt = (format or 'gguf').strip().lower()
+    if fmt not in ('gguf', 'mlx', 'strata', 'basalt'):
+        fmt = 'gguf'
     try:
         result = http_json('https://huggingface.co/api/models/' + repo + '/tree/main?recursive=true&expand=false', timeout=20)
-        if format == 'mlx':
+        if fmt == 'mlx':
             files = [
                 {'filename': f.get('path'), 'size_gb': round((f.get('size') or 0) / 1e9, 2), 'size_bytes': f.get('size') or 0}
                 for f in result
@@ -2345,6 +2470,21 @@ def hf_files(repo: str, format: str = 'gguf'):
             ]
             total_bytes = sum(f['size_bytes'] for f in files)
             return {'files': files, 'format': 'mlx', 'total_bytes': total_bytes, 'total_gb': round(total_bytes / 1e9, 2)}
+        if fmt == 'basalt':
+            files = [
+                {'filename': f.get('path'), 'size_gb': round((f.get('size') or 0) / 1e9, 2), 'size_bytes': f.get('size') or 0}
+                for f in result
+                if f.get('type', 'file') == 'file' and f.get('path', '').lower().endswith('.basalt')
+            ]
+            return {'files': files, 'format': 'basalt'}
+        if fmt == 'strata':
+            files = [
+                {'filename': f.get('path'), 'size_gb': round((f.get('size') or 0) / 1e9, 2), 'size_bytes': f.get('size') or 0}
+                for f in result
+                if f.get('type', 'file') == 'file' and f.get('path', '').lower().endswith(('.strata', '.gguf'))
+            ]
+            files.sort(key=lambda x: (0 if x['filename'].lower().endswith('.strata') else 1, x['filename'].lower()))
+            return {'files': files, 'format': 'strata'}
         files = [{'filename': f.get('path'), 'size_gb': round((f.get('size') or 0) / 1e9, 2), 'size_bytes': f.get('size') or 0} for f in result if f.get('path', '').lower().endswith('.gguf')]
         return {'files': files, 'format': 'gguf'}
     except Exception as e:
@@ -2426,13 +2566,19 @@ def hf_download(d: Download):
         t.start()
         return {'ok': True, 'id': dl_id, 'message': 'MLX snapshot download started in background'}
 
-    # P1-22: HF repos commonly nest large GGUFs in subfolders; allow clean relative POSIX paths but reject
+    # P1-22: HF repos commonly nest large packs in subfolders; allow clean relative POSIX paths but reject
     # absolute paths, drive letters, backslashes, NUL bytes and any '..' component, then double-check containment.
     rel_raw = (d.filename or '').strip()
-    if not rel_raw.lower().endswith('.gguf') or '\\' in rel_raw or '\x00' in rel_raw \
+    allowed_exts = {
+        'gguf': ('.gguf',),
+        'basalt': ('.basalt',),
+        'strata': ('.strata', '.gguf'),
+    }.get(d.format, ('.gguf',))
+    if not rel_raw.lower().endswith(allowed_exts) or '\\' in rel_raw or '\x00' in rel_raw \
             or rel_raw.startswith('/') or re.match(r'^[A-Za-z]:', rel_raw) \
             or any(part == '..' for part in PurePosixPath(rel_raw).parts):
-        raise HTTPException(400, 'Invalid filename (GGUF file; clean relative subfolders allowed)')
+        ext_label = '/'.join(allowed_exts)
+        raise HTTPException(400, f'Invalid filename ({ext_label} file; clean relative subfolders allowed)')
 
     dest_path = dest_dir / rel_raw
     if not dest_path.resolve().is_relative_to(dest_dir.resolve()):
@@ -2443,7 +2589,7 @@ def hf_download(d: Download):
         if dl_id in downloads and downloads[dl_id]['state'] == 'downloading':
             raise HTTPException(409, 'Download already running')
         downloads[dl_id] = {
-            'id': dl_id, 'repo': d.repo, 'filename': rel_raw, 'format': 'gguf',
+            'id': dl_id, 'repo': d.repo, 'filename': rel_raw, 'format': d.format,
             'dest': str(dest_path), 'state': 'downloading',
             'received': 0, 'total': 0, 'speed_mb_s': 0,
             'started': datetime.now().isoformat(), 'error': None,
@@ -2477,6 +2623,38 @@ def hf_download(d: Download):
                         downloads[dl_id]['received'] = received
                         downloads[dl_id]['speed_mb_s'] = round((received / elapsed) / 1e6, 2)
             os.replace(part_path, dest_path)
+
+            # For .strata packs, also fetch lightweight sibling tokenizer/config companion files if present.
+            if d.format == 'strata' and rel_raw.lower().endswith('.strata'):
+                try:
+                    tree = http_json('https://huggingface.co/api/models/' + d.repo + '/tree/main?recursive=true&expand=false', timeout=20)
+                    for entry in tree:
+                        if entry.get('type', 'file') != 'file':
+                            continue
+                        comp_rel = entry.get('path', '')
+                        comp_sz = int(entry.get('size') or 0)
+                        if not _is_strata_companion_file(comp_rel, comp_sz):
+                            continue
+                        comp_p = Path(comp_rel)
+                        if comp_p.is_absolute() or '..' in comp_p.parts:
+                            continue
+                        comp_target = (dest_dir / comp_p).resolve()
+                        if not comp_target.is_relative_to(dest_dir.resolve()) or comp_target.is_file():
+                            continue
+                        comp_target.parent.mkdir(parents=True, exist_ok=True)
+                        comp_part = comp_target.with_name(comp_target.name + '.part')
+                        comp_url = f"https://huggingface.co/{d.repo}/resolve/main/{urllib.parse.quote(comp_rel, safe='/')}"
+                        comp_req = urllib.request.Request(comp_url, headers={'User-Agent': 'llmCode/1.0'})
+                        with urllib.request.urlopen(comp_req, timeout=30, context=get_ssl_context()) as cr, open(comp_part, 'wb') as cf:
+                            while True:
+                                cchunk = cr.read(262144)
+                                if not cchunk:
+                                    break
+                                cf.write(cchunk)
+                        os.replace(comp_part, comp_target)
+                except Exception:
+                    pass
+
             with downloads_lock:
                 downloads[dl_id]['state'] = 'complete'
                 downloads[dl_id]['completed'] = datetime.now().isoformat()

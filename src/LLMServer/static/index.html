@@ -721,9 +721,11 @@
       <summary>Search &amp; Download from Hugging Face</summary>
       <div class="content">
         <div style="display: flex; gap: 8px; margin-bottom: 14px;">
-          <select id="hfFormat" style="width:auto; min-width:105px;">
+          <select id="hfFormat" style="width:auto; min-width:130px;" onchange="onHfFormatChange()">
             <option value="gguf" selected>GGUF</option>
             <option value="mlx">MLX</option>
+            <option value="strata">Strata (.strata)</option>
+            <option value="basalt">Basalt (.basalt)</option>
           </select>
           <input id="search" class="mono" value="Qwen2.5-Coder" placeholder="Search HF repo...">
           <button class="primary" onclick="searchHF()">Search</button>
@@ -934,7 +936,9 @@ function onBackendChange() {
   }
   const lbl = $('selectedModelLabel');
   if (lbl && lbl.firstChild) {
-    lbl.firstChild.textContent = isMlx ? 'Selected HF/MLX Model ' : (isBasalt ? 'Selected .basalt Pack ' : 'Selected GGUF Model ');
+    lbl.firstChild.textContent = isMlx
+      ? 'Selected HF/MLX Model '
+      : (isBasalt ? 'Selected .basalt Pack ' : (be === 'strata' ? 'Selected Strata / GGUF Model ' : 'Selected GGUF Model '));
   }
   const lanSel = $('lanAccess');
   lanSel.disabled = false;
@@ -1073,12 +1077,14 @@ function renderModelDropdown() {
   const be = $('backendEngine') ? $('backendEngine').value : 'llama.cpp';
   const isMlx = be === 'mlx';
   const isBasalt = be === 'basalt';
+  const isStrata = be === 'strata';
   sel.replaceChildren();
-  // Split shards (index > 1) and MTP/Engram sidecars are never primary-selectable.
+  // Split shards (index > 1) and MTP/Engram/Vision sidecars are never primary-selectable.
   const filtered = (localModels || []).filter(m => {
     if (m.mmproj || m.dspark || m.ple || m.split_shard || m.mtp_sidecar) return false;
     if (isMlx) return m.format === 'mlx';
     if (isBasalt) return m.format === 'basalt';
+    if (isStrata) return m.format === 'strata' || m.format === 'gguf';
     return m.format === 'gguf';
   });
   for (const m of filtered) {
@@ -1087,6 +1093,7 @@ function renderModelDropdown() {
     let tags = [];
     if (m.format === 'mlx') tags.push('HF/MLX');
     if (m.format === 'basalt') tags.push('BASALT');
+    if (m.format === 'strata') tags.push('STRATA');
     if (m.quantization_bits) tags.push(m.quantization_bits + '-bit');
     if (m.sibling_dspark) tags.push('DSpark');
     if (m.nextn_predict_layers > 0) tags.push('MTP');
@@ -1714,6 +1721,16 @@ async function browseTo(path) {
   }
 }
 
+function onHfFormatChange() {
+  const fmt = $('hfFormat') ? $('hfFormat').value : 'gguf';
+  const inp = $('search');
+  if (!inp) return;
+  const cur = inp.value.trim();
+  if ((fmt === 'strata' || fmt === 'basalt') && (!cur || cur === 'Qwen2.5-Coder')) {
+    inp.value = 'Qwen4-35B-A3B';
+  }
+}
+
 async function searchHF() {
   try {
     let q = $('search').value;
@@ -1811,7 +1828,7 @@ async function viewFiles(repo, box, fmt = 'gguf') {
       btn.onclick = async () => {
         if (!confirm('Download ' + file.filename + '?')) return;
         try {
-          await post('/hf/download', { repo, filename: file.filename, format: 'gguf' });
+          await post('/hf/download', { repo, filename: file.filename, format: fmt });
           toast('Download initiated');
           pollDownloadsLoop();
         } catch(e) { toast(e.message); }
@@ -1819,7 +1836,7 @@ async function viewFiles(repo, box, fmt = 'gguf') {
       row.append(label, btn);
       content.append(row);
     }
-    if (!d.files.length) content.textContent = 'No GGUF models found in repository.';
+    if (!d.files.length) content.textContent = `No ${fmt.toUpperCase()} models found in repository.`;
     box.append(content);
   } catch(e) {
     toast(e.message);
