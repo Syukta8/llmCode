@@ -52,6 +52,13 @@ from src.common.paths import (
     sync_config,
     write_secret,
 )
+from src.common.dflash import (
+    DFLASH_FAMILY_SPEC_TYPES,
+    detect_dflash_spec_type,
+    find_sibling_dflash_draft,
+    is_dflash_sidecar_name,
+    resolve_dflash_spec_type,
+)
 from src.common.binary_flags import FORBIDDEN_CUSTOM_FLAGS, get_binary_supported_flags, parse_and_sanitize_custom_flags, serialize_flags  # noqa: F401 (re-exported for llmcode.py parity + tests)
 from src.common.process import detect_terminal, spawn_in_terminal, kill_process_tree, register_role_pid, clear_role_pid, role_running, _quote_bin, _env_prefix
 from src.common.ssl_utils import get_ssl_context
@@ -666,7 +673,7 @@ class Deploy(BaseModel):
     main_gpu: int = Field(default=0, ge=0, le=16)
     split_mode: str = Field(default='layer', pattern='^(none|layer|row)$')
     lan_access: bool = False
-    mtp_mode: str = Field(default='auto', pattern=r'^(auto|on|off|draft-mtp|draft-dspark)$')
+    mtp_mode: str = Field(default='auto', pattern=r'^(auto|on|off|draft-mtp|draft-dspark|draft-dflash|draft-dflash2)$')
     spec_draft_n_max: int = Field(default=16, ge=1, le=64)
     spec_draft_p_min: float = Field(default=0.75, ge=0.0, le=1.0)
     mmproj_mode: str = Field(default='auto', pattern=r'^(auto|off)$')
@@ -740,7 +747,7 @@ class HarnessLaunch(BaseModel):
     main_gpu: int = Field(default=0, ge=0, le=16)
     split_mode: str = Field(default='layer', pattern='^(none|layer|row)$')
     lan_access: bool = False
-    mtp_mode: str = Field(default='auto', pattern=r'^(auto|on|off|draft-mtp|draft-dspark)$')
+    mtp_mode: str = Field(default='auto', pattern=r'^(auto|on|off|draft-mtp|draft-dspark|draft-dflash|draft-dflash2)$')
     spec_draft_n_max: int = Field(default=16, ge=1, le=64)
     spec_draft_p_min: float = Field(default=0.75, ge=0.0, le=1.0)
     mmproj_mode: str = Field(default='auto', pattern=r'^(auto|off)$')
@@ -901,7 +908,7 @@ def safe_model_path(path, backend: str = 'llama.cpp'):
                 'Choose an existing GGUF under models/ or a valid Hugging Face GGUF ref (org/repo or org/repo:QUANT)',
             )
         low_name = p.name.lower()
-        if 'mmproj' in low_name or low_name.startswith('dspark-') or is_ple_sidecar_name(p.name) or is_mtp_sidecar_name(p.name):
+        if 'mmproj' in low_name or is_dflash_sidecar_name(p.name) or is_ple_sidecar_name(p.name) or is_mtp_sidecar_name(p.name):
             raise HTTPException(400, f'Selected file is a sidecar, not a runnable model: {p.name}')
         split_info = split_gguf_info(p.name)
         if split_info and int(split_info[1]) > 1:
@@ -934,7 +941,7 @@ def safe_model_path(path, backend: str = 'llama.cpp'):
     if not p.is_relative_to(MODEL_DIR) or not p.is_file() or p.suffix.lower() != '.gguf':
         raise HTTPException(400, 'Choose an existing GGUF from the configured model directory')
     low_name = p.name.lower()
-    if 'mmproj' in low_name or low_name.startswith('dspark-') or is_ple_sidecar_name(p.name) or is_mtp_sidecar_name(p.name):
+    if 'mmproj' in low_name or is_dflash_sidecar_name(p.name) or is_ple_sidecar_name(p.name) or is_mtp_sidecar_name(p.name):
         raise HTTPException(400, f'Selected file is a sidecar, not a runnable model: {p.name}')
     split_info = split_gguf_info(p.name)
     if split_info and int(split_info[1]) > 1:
@@ -1218,24 +1225,8 @@ def find_sibling_mmproj(model_path: Path) -> Optional[Dict[str, Any]]:
 
 
 def find_sibling_dspark(model_path: Path) -> Optional[Dict[str, Any]]:
-    """Locates a sibling dspark-*.gguf draft sidecar in the same directory as `model_path`."""
-    try:
-        parent = Path(model_path).resolve().parent
-        if not parent.is_dir():
-            return None
-        resolved = Path(model_path).resolve()
-        for cand in sorted(parent.glob('*.gguf')):
-            if cand.is_file() and cand.name.lower().startswith('dspark-') and cand.resolve() != resolved:
-                st = cand.stat()
-                return {
-                    'path': str(cand),
-                    'name': cand.name,
-                    'size_gb': round(st.st_size / 1e9, 2),
-                    'size_bytes': st.st_size,
-                }
-    except Exception:
-        pass
-    return None
+    """Locates a sibling dspark-*.gguf or dflash-*.gguf draft sidecar in the same directory as `model_path`."""
+    return find_sibling_dflash_draft(model_path)
 
 
 def is_ple_sidecar_name(name: str) -> bool:
@@ -1486,7 +1477,8 @@ def models():
             if p.is_file():
                 st = p.stat()
                 is_mmproj = 'mmproj' in p.name.lower()
-                is_dspark = p.name.lower().startswith('dspark-')
+                is_dspark = is_dflash_sidecar_name(p.name)
+                dflash_spec_type = detect_dflash_spec_type(p) if is_dspark else ''
                 is_ple = is_ple_sidecar_name(p.name)
                 split_info = None if (is_mmproj or is_dspark or is_ple) else split_gguf_info(p.name)
                 is_split_shard = bool(split_info and 1 < int(split_info[1]) <= int(split_info[2]))
@@ -1508,6 +1500,7 @@ def models():
                     'modified': datetime.fromtimestamp(st.st_mtime).isoformat(timespec='minutes'),
                     'mmproj': is_mmproj,
                     'dspark': is_dspark,
+                    'dflash_spec_type': dflash_spec_type,
                     'ple': is_ple,
                     'split_shard': is_split_shard,
                     'mtp_sidecar': is_mtp_sidecar,
@@ -1768,15 +1761,19 @@ def launch_backend_process(backend, path, params):
     raw_custom_args = parse_and_sanitize_custom_flags(getattr(params, 'custom_flags', '') or '')
 
     dspark_active = False
+    dspark_spec_type = 'draft-dspark'
     mtp_active = False
     stripped_spec = False
     if backend == 'llama.cpp':
         has_dspark = bool(sibling_dspark and sibling_dspark.get('path'))
-        if spec_mode == 'draft-dspark' or (spec_mode == 'auto' and has_dspark):
+        if spec_mode in DFLASH_FAMILY_SPEC_TYPES or (spec_mode == 'auto' and has_dspark):
             if has_dspark:
                 dspark_active = True
+                dspark_spec_type, spec_notice = resolve_dflash_spec_type(spec_mode, sibling_dspark)
+                if spec_notice:
+                    append_log(f"[INFO] {spec_notice}")
             else:
-                append_log("[WARN] draft-dspark requested but no sibling dspark-*.gguf found; skipping speculative decoding.")
+                append_log(f"[WARN] {spec_mode} requested but no sibling dspark-*.gguf or dflash-*.gguf found; skipping speculative decoding.")
         elif spec_mode == 'draft-mtp' or (spec_mode == 'auto' and nextn_layers > 0):
             if parallel_slots > 1:
                 stripped_spec = True
@@ -1985,7 +1982,7 @@ def launch_backend_process(backend, path, params):
                 args.extend(['--override-kv', f'{arch}.context_length=int:{effective_ctx}'])
         if dspark_active:
             args.extend([
-                '--spec-type', 'draft-dspark',
+                '--spec-type', dspark_spec_type,
                 '--spec-draft-model', str(sibling_dspark['path']),
                 '--spec-draft-ngl', str(params.layers),
             ])
@@ -2114,7 +2111,7 @@ def launch_backend_process(backend, path, params):
         'mtp_active': mtp_active,
         'dspark_active': dspark_active,
         'dspark_path': sibling_dspark.get('path') if dspark_active else None,
-        'spec_type': 'draft-dspark' if dspark_active else ('draft-mtp' if mtp_active else 'none'),
+        'spec_type': dspark_spec_type if dspark_active else ('draft-mtp' if mtp_active else 'none'),
         'spec_draft_n_max': spec_draft_n_max,
         'spec_draft_p_min': spec_draft_p_min,
         'mmproj_mode': mmproj_mode,

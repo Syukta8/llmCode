@@ -551,14 +551,16 @@
           <div class="field gguf-only-field">
             <label>Speculative Decoding <span id="mtpHeadBadge" class="badge">Auto</span></label>
             <select id="mtpMode" onchange="updateVramAndMtpAdvisory()">
-              <option value="auto" selected>Auto (DSpark sidecar or MTP head)</option>
+              <option value="auto" selected>Auto (DFlash / DSpark sidecar or MTP head)</option>
+              <option value="draft-dflash2">Force DFlash2 (--spec-type draft-dflash2)</option>
+              <option value="draft-dflash">Force DFlash (--spec-type draft-dflash)</option>
               <option value="draft-dspark">Force DSpark (--spec-type draft-dspark)</option>
               <option value="draft-mtp">Force MTP (--spec-type draft-mtp)</option>
               <option value="off">OFF (Standard Single-Token)</option>
             </select>
           </div>
           <div class="field gguf-only-field">
-            <label>MTP Draft Max / Confidence <span id="mtpDraftTuningNote" class="badge" style="display:none;">N/A for DSpark</span></label>
+            <label>MTP Draft Max / Confidence <span id="mtpDraftTuningNote" class="badge" style="display:none;">N/A for DFlash/DSpark</span></label>
             <div style="display:flex; gap:6px;">
               <input id="specDraftNMax" type="number" min="1" max="64" step="1" value="16" title="--spec-draft-n-max (Default: 16)" style="flex:1;" oninput="updateVramAndMtpAdvisory()">
               <input id="specDraftPMin" type="number" min="0.0" max="1.0" step="0.05" value="0.75" title="--spec-draft-p-min (Default: 0.75)" style="flex:1;" oninput="updateVramAndMtpAdvisory()">
@@ -1095,7 +1097,7 @@ function renderModelDropdown() {
     if (m.format === 'basalt') tags.push('BASALT');
     if (m.format === 'strata') tags.push('STRATA');
     if (m.quantization_bits) tags.push(m.quantization_bits + '-bit');
-    if (m.sibling_dspark) tags.push('DSpark');
+    if (m.sibling_dspark) tags.push(dflashSpecLabel(m.sibling_dspark.spec_type));
     if (m.nextn_predict_layers > 0) tags.push('MTP');
     if (m.sibling_mmproj) tags.push('Vision');
     if (m.sibling_ple) tags.push('Engram');
@@ -1148,7 +1150,7 @@ async function loadModels() {
       size.className = 'model-size';
       let metaLabel = Math.round(modelSizeGb(m) * 100) / 100 + ' GB';
       if (m.quantization_bits) metaLabel += ` · ${m.quantization_bits}-bit`;
-      if (m.sibling_dspark) metaLabel += ' · DSpark';
+      if (m.sibling_dspark) metaLabel += ` · ${dflashSpecLabel(m.sibling_dspark.spec_type)}`;
       if (m.nextn_predict_layers > 0) metaLabel += ' · MTP';
       if (m.sibling_mmproj) metaLabel += ' · Vision';
       if (m.sibling_ple || m.ple) metaLabel += ' · Engram';
@@ -1156,7 +1158,7 @@ async function loadModels() {
       size.textContent = metaLabel;
       let btn = document.createElement('button');
       btn.className = 'subtle';
-      btn.textContent = m.mmproj ? 'Projector' : (m.dspark ? 'DSpark Draft' : (m.ple ? 'Engram/PLE' : (m.mtp_sidecar || m.split_shard) ? 'Sidecar / Shard' : 'Select'));
+      btn.textContent = m.mmproj ? 'Projector' : (m.dspark ? `${dflashSpecLabel(m.dflash_spec_type)} Draft` : (m.ple ? 'Engram/PLE' : (m.mtp_sidecar || m.split_shard) ? 'Sidecar / Shard' : 'Select'));
       // Split shards + MTP/Engram sidecars are inert: no per-model action for them.
       btn.disabled = Boolean(m.mmproj) || Boolean(m.dspark) || Boolean(m.ple) || Boolean(m.mtp_sidecar) || Boolean(m.split_shard);
       btn.onclick = () => {
@@ -1214,11 +1216,20 @@ function tokenizeCustomFlags(raw) {
   return tokens.filter(Boolean);
 }
 
-// DSpark draft-tuning active: sibling DSpark model + mtpMode in draft-dspark/auto.
+const DFLASH_SPEC_MODES = new Set(['draft-dspark', 'draft-dflash', 'draft-dflash2']);
+
+function dflashSpecLabel(specType) {
+  if (specType === 'draft-dflash2') return 'DFlash2';
+  if (specType === 'draft-dflash') return 'DFlash';
+  if (specType === 'draft-lilicorr') return 'LiliCorr';
+  return 'DSpark';
+}
+
+// DFlash/DSpark draft-tuning active: sibling DFlash-family sidecar + matching mtpMode/auto.
 function isDsparkDraftTuningActive() {
   const m = getSelectedModelObj();
   const mode = $('mtpMode') ? $('mtpMode').value : 'auto';
-  return Boolean(m && m.sibling_dspark) && (mode === 'draft-dspark' || mode === 'auto');
+  return Boolean(m && m.sibling_dspark) && (mode === 'auto' || DFLASH_SPEC_MODES.has(mode));
 }
 
 function sanitizeCustomFlagsInput() {
@@ -1273,7 +1284,7 @@ function onModelSelectionChange() {
       };
       if (m.architecture) spans.push(mkBadge(m.architecture));
       if (m.context_length > 0) spans.push(mkBadge(`Native ${Math.round(m.context_length / 1024)}K`));
-      if (m.sibling_dspark) spans.push(mkBadge(`DSpark (${m.sibling_dspark.size_gb} GB)`, 'var(--emerald)'));
+      if (m.sibling_dspark) spans.push(mkBadge(`${dflashSpecLabel(m.sibling_dspark.spec_type)} (${m.sibling_dspark.size_gb} GB)`, 'var(--emerald)'));
       if (m.nextn_predict_layers > 0) spans.push(mkBadge(`MTP (${m.nextn_predict_layers} head)`, 'var(--emerald)'));
       if (m.sibling_mmproj) spans.push(mkBadge(`mmproj (${m.sibling_mmproj.size_gb} GB)`));
       if (m.sibling_ple) spans.push(mkBadge(`Engram (${m.sibling_ple.size_gb} GB · CPU/Disk)`, 'var(--sky, #38bdf8)'));
@@ -1369,7 +1380,7 @@ function updateVramAndMtpAdvisory() {
   const hasDspark = Boolean(m.sibling_dspark);
   const hasMtp = (m.nextn_predict_layers || 0) > 0;
   const specMode = mtpMode === 'on' ? 'draft-mtp' : mtpMode;
-  const dsparkActive = hasDspark && (specMode === 'draft-dspark' || specMode === 'auto');
+  const dsparkActive = hasDspark && (specMode === 'auto' || DFLASH_SPEC_MODES.has(specMode));
   const mtpActive = !dsparkActive && slots === 1 && (specMode === 'draft-mtp' || (specMode === 'auto' && hasMtp));
   const mmprojActive = mmprojMode === 'auto' && Boolean(m.sibling_mmproj);
 
@@ -1396,8 +1407,9 @@ function updateVramAndMtpAdvisory() {
     );
   }
   if (vramGb > 0 && est.totalGb > vramGb * 0.95) {
+    const draftTag = m.sibling_dspark ? dflashSpecLabel(m.sibling_dspark.spec_type) : 'DSpark';
     warnings.push(
-      `<strong>VRAM Spillover Risk (${gpuName} ${vramGb} GB):</strong> Estimated footprint is <strong>~${est.totalGb} GB</strong> (Model: ${est.modelGb}G${est.mmprojGb ? ` + mmproj: ${est.mmprojGb}G` : ''}${est.dsparkGb ? ` + DSpark: ${est.dsparkGb}G` : ''} + ${mtpActive ? '2x MTP ' : ''}KV/Compute: ${(est.totalGb - est.modelGb - est.mmprojGb - est.dsparkGb).toFixed(1)}G). Exceeding dedicated VRAM spills into shared PCIe RAM and severely throttles generation.`
+      `<strong>VRAM Spillover Risk (${gpuName} ${vramGb} GB):</strong> Estimated footprint is <strong>~${est.totalGb} GB</strong> (Model: ${est.modelGb}G${est.mmprojGb ? ` + mmproj: ${est.mmprojGb}G` : ''}${est.dsparkGb ? ` + ${draftTag}: ${est.dsparkGb}G` : ''} + ${mtpActive ? '2x MTP ' : ''}KV/Compute: ${(est.totalGb - est.modelGb - est.mmprojGb - est.dsparkGb).toFixed(1)}G). Exceeding dedicated VRAM spills into shared PCIe RAM and severely throttles generation.`
     );
   }
 

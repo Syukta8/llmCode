@@ -8,6 +8,7 @@ Unit tests for Unsloth Studio headless serving pipeline:
   - Minted `sk-unsloth-...` API key capture from log/auth dir into config/api_key + config/agent.env, and C2 stop wipe
 """
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -184,6 +185,40 @@ class TestUnslothStudio(unittest.TestCase):
         setup_calls = [c for c in calls if len(c[0]) >= 3 and c[0][1:3] == ['studio', 'setup']]
         self.assertEqual(len(setup_calls), 1)
         self.assertEqual(setup_calls[0][1]['UNSLOTH_STUDIO_HOME'], str(studio_dir))
+
+    def test_install_unsloth_uv_splits_torch_and_falls_back_on_r2_timeout(self):
+        studio_dir = self.root / 'bin' / 'windows' / 'unsloth-studio'
+        venv_dir = studio_dir / 'unsloth_studio'
+        bin_dir = venv_dir / ('Scripts' if os.name == 'nt' else 'bin')
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        (bin_dir / ('python.exe' if os.name == 'nt' else 'python3')).write_text('', encoding='utf-8')
+        (bin_dir / ('uv.exe' if os.name == 'nt' else 'uv')).write_text('', encoding='utf-8')
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            # Simulate download-r2.pytorch.org connect timeout during hardware torch install
+            if '--torch-backend=auto' in cmd:
+                raise subprocess.CalledProcessError(1, cmd)
+            if any(str(a).startswith('unsloth') for a in cmd) and 'install' in cmd:
+                (bin_dir / ('unsloth.exe' if os.name == 'nt' else 'unsloth')).write_text('', encoding='utf-8')
+            return MagicMock(returncode=0)
+
+        with patch.object(setup_binaries, 'get_unsloth_venv_dir', return_value=venv_dir), \
+             patch.object(setup_binaries, 'get_unsloth_studio_dir', return_value=studio_dir), \
+             patch.object(setup_binaries, '_torch_index_url_for_hw', return_value='https://download.pytorch.org/whl/cu126'), \
+             patch.object(setup_binaries.subprocess, 'run', side_effect=fake_run):
+            ok = setup_binaries.install_unsloth_source({'gpu': {'acceleration': 'cuda'}}, upgrade=True)
+
+        self.assertTrue(ok)
+        torch_calls = [c for c in calls if '--torch-backend=auto' in c]
+        unsloth_calls = [c for c in calls if any(str(a).startswith('unsloth>=') for a in c)]
+        self.assertEqual(len(torch_calls), 1)
+        self.assertIn('torch', torch_calls[0])
+        self.assertNotIn('unsloth>=2026.4.1', torch_calls[0])
+        self.assertEqual(len(unsloth_calls), 1)
+        self.assertNotIn('--torch-backend=auto', unsloth_calls[0])
+        self.assertIn('--upgrade-package', unsloth_calls[0])
 
 
 if __name__ == '__main__':

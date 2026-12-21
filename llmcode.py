@@ -55,6 +55,12 @@ from src.common.process import (
     spawn_in_terminal,
     stop_all_services,
 )
+from src.common.dflash import (
+    DFLASH_FAMILY_SPEC_TYPES,
+    find_sibling_dflash_draft,
+    is_dflash_sidecar_name,
+    resolve_dflash_spec_type,
+)
 from src.common.ssl_utils import get_ssl_context
 
 
@@ -522,15 +528,9 @@ def _find_sibling_mmproj(model_path: Path):
 
 
 def _find_sibling_dspark(model_path: Path):
-    """Return sibling dspark-*.gguf draft sidecar path in model_path's directory, or None."""
-    try:
-        resolved = model_path.resolve()
-        for cand in sorted(model_path.parent.glob('*.gguf')):
-            if cand.is_file() and cand.name.lower().startswith('dspark-') and cand.resolve() != resolved:
-                return cand
-    except Exception:
-        pass
-    return None
+    """Return sibling dspark-*.gguf or dflash-*.gguf draft sidecar path in model_path's directory, or None."""
+    sib = find_sibling_dflash_draft(model_path)
+    return Path(sib['path']) if sib else None
 
 
 _SPLIT_GGUF_RE = re.compile(r'^(?P<prefix>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$')
@@ -670,7 +670,7 @@ def _serve_unsloth(args):
     ggufs = [
         p for p in sorted(MODEL_DIR.rglob('*.gguf'))
         if 'mmproj' not in p.name.lower()
-        and not p.name.lower().startswith('dspark-')
+        and not is_dflash_sidecar_name(p.name)
         and not _is_ple_sidecar_name(p.name)
         and not _is_split_shard_extra(p.name)
         and not _is_mtp_sidecar_file(p.name)
@@ -822,7 +822,7 @@ def cmd_serve(args):
     ggufs = [
         p for p in sorted(MODEL_DIR.rglob('*.gguf'))
         if 'mmproj' not in p.name.lower()
-        and not p.name.lower().startswith('dspark-')
+        and not is_dflash_sidecar_name(p.name)
         and not _is_ple_sidecar_name(p.name)
         # P0-5: split shards >1 and MTP sidecars are never standalone launch targets.
         and not _is_split_shard_extra(p.name)
@@ -922,15 +922,18 @@ def cmd_serve(args):
         for f in ('--spec-type', '--spec-draft-model', '--model-draft', '-md')
     )
     if not has_manual_spec:
-        sibling_dspark = _find_sibling_dspark(model_file)
-        if spec_mode in ('auto', 'draft-dspark') and sibling_dspark:
+        sibling_draft = find_sibling_dflash_draft(model_file)
+        if spec_mode in ('auto', *DFLASH_FAMILY_SPEC_TYPES) and sibling_draft:
+            resolved_spec, spec_notice = resolve_dflash_spec_type(spec_mode, sibling_draft)
+            if spec_notice:
+                print(f"Notice: {spec_notice}")
             cmd += [
-                '--spec-type', 'draft-dspark',
-                '--spec-draft-model', str(sibling_dspark),
+                '--spec-type', resolved_spec,
+                '--spec-draft-model', str(sibling_draft['path']),
                 '--spec-draft-ngl', str(args.layers),
             ]
-        elif spec_mode == 'draft-dspark':
-            print("Warning: --spec-mode draft-dspark requested but no sibling dspark-*.gguf found.")
+        elif spec_mode in DFLASH_FAMILY_SPEC_TYPES:
+            print(f"Warning: --spec-mode {spec_mode} requested but no sibling dspark-*.gguf or dflash-*.gguf found.")
         elif spec_mode == 'draft-mtp':
             if parallel_slots > 1:
                 print(f"Notice: Auto-disabled draft-mtp because --parallel {parallel_slots} > 1.")
@@ -949,10 +952,10 @@ def cmd_serve(args):
             while i < len(raw_extra):
                 if raw_extra[i] == '--spec-type':
                     nxt = raw_extra[i + 1] if (i + 1 < len(raw_extra) and not raw_extra[i + 1].startswith('-')) else ''
-                    if nxt != 'draft-dspark':
+                    if nxt not in DFLASH_FAMILY_SPEC_TYPES:
                         i += 2 if nxt else 1
                         continue
-                if raw_extra[i].startswith('--spec-type=') and raw_extra[i] != '--spec-type=draft-dspark':
+                if raw_extra[i].startswith('--spec-type=') and raw_extra[i].split('=', 1)[1] not in DFLASH_FAMILY_SPEC_TYPES:
                     i += 1
                     continue
                 cleaned_extra.append(raw_extra[i])
@@ -1336,7 +1339,7 @@ def main():
     p_serve.add_argument("--mmproj-mode", default="auto", choices=["auto", "off"], help="Sibling mmproj auto-attachment")
     p_serve.add_argument("--ple-mode", default="auto", choices=["auto", "off"], help="Sibling Engram/PLE sidecar auto-attachment (--ple)")
     p_serve.add_argument("--lazy-mode", default="auto", choices=["auto", "on", "off"], help="PLE lazy disk-streaming mode (--lazy-mode)")
-    p_serve.add_argument("--spec-mode", default="auto", choices=["auto", "draft-dspark", "draft-mtp", "off"], help="Speculative decoding mode (auto pairs sibling dspark-*.gguf)")
+    p_serve.add_argument("--spec-mode", default="auto", choices=["auto", "draft-dspark", "draft-dflash", "draft-dflash2", "draft-mtp", "off"], help="Speculative decoding mode (auto pairs sibling dspark-*.gguf or dflash-*.gguf)")
     p_serve.add_argument("--reasoning", default="on", choices=["on", "off"], help="Reasoning mode (--reasoning on|off)")
     p_serve.add_argument("--custom-flags", default="", help="Additional raw flags to pass")
     p_serve.set_defaults(func=cmd_serve)

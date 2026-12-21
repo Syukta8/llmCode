@@ -1345,21 +1345,52 @@ def install_unsloth_source(hw: Dict[str, Any], upgrade: bool = False) -> bool:
 
         uv_bin = venv_dir / ('Scripts/uv.exe' if os.name == 'nt' else 'bin/uv')
         torch_idx = _torch_index_url_for_hw(hw)
+        accel = str(hw.get('gpu', {}).get('acceleration', '')).lower()
+        has_gpu_torch = accel in ('cuda', 'rocm', 'xpu')
+
         if uv_bin.is_file():
-            # Always use uv's --torch-backend=auto (never --extra-index-url cu126, whose mirrored
-            # old transitive deps like urllib3/protobuf force uv's first-index resolver to backtrack
-            # unsloth to pre-Studio 2025.x releases).
+            # Split PyTorch CUDA wheel install from unsloth install:
+            # 1) On Windows, uv's default first-index strategy with --torch-backend=auto binds
+            #    torchao>=0.13.0 to PyTorch's CUDA index (Linux-only wheels), failing resolution.
+            # 2) PyTorch CUDA indices redirect wheels to download-r2.pytorch.org; if that CDN is
+            #    unreachable, fall back cleanly to PyPI (Unsloth Studio GGUF serving wraps llama-server).
+            if has_gpu_torch:
+                torch_cmd = [str(uv_bin), 'pip', 'install', '--python', str(venv_py)]
+                if upgrade:
+                    torch_cmd.append('--upgrade')
+                torch_cmd.extend(['torch', 'torchvision', '--torch-backend=auto'])
+                print(f"Installing hardware-matched PyTorch into {venv_dir} ...")
+                try:
+                    subprocess.run(torch_cmd, check=True)
+                except subprocess.CalledProcessError as torch_err:
+                    print(
+                        f"Warning: Hardware PyTorch install failed ({torch_err}); "
+                        "falling back to PyPI wheels (GGUF serving via Unsloth Studio remains supported)."
+                    )
+
             install_cmd = [str(uv_bin), 'pip', 'install', '--python', str(venv_py)]
             if upgrade:
-                install_cmd.append('--upgrade')
-            install_cmd.extend(['unsloth>=2026.4.1', '--torch-backend=auto'])
+                install_cmd.extend(['--upgrade-package', 'unsloth', '--upgrade-package', 'unsloth-zoo'])
+            install_cmd.append('unsloth>=2026.4.1')
         else:
+            if has_gpu_torch and torch_idx:
+                torch_cmd = [str(venv_py), '-m', 'pip', 'install', '--timeout', '60']
+                if upgrade:
+                    torch_cmd.append('--upgrade')
+                torch_cmd.extend(['--index-url', torch_idx, 'torch', 'torchvision'])
+                print(f"Installing hardware-matched PyTorch into {venv_dir} ...")
+                try:
+                    subprocess.run(torch_cmd, check=True)
+                except subprocess.CalledProcessError as torch_err:
+                    print(
+                        f"Warning: Hardware PyTorch install failed ({torch_err}); "
+                        "falling back to PyPI wheels (GGUF serving via Unsloth Studio remains supported)."
+                    )
+
             install_cmd = [str(venv_py), '-m', 'pip', 'install', '--timeout', '60']
             if upgrade:
                 install_cmd.append('--upgrade')
             install_cmd.append('unsloth>=2026.4.1')
-            if torch_idx:
-                install_cmd.extend(['--extra-index-url', torch_idx])
 
         print(f"Installing Unsloth Studio into {venv_dir} ...")
         subprocess.run(install_cmd, check=True)

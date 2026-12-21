@@ -13,15 +13,23 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import llmcode
 from src.LLMServer import app as server_app
 
 
-def _minimal_gguf_bytes() -> bytes:
-    """Returns a valid empty GGUF v3 header (>= 32 bytes) so get_gguf_metadata parses cleanly."""
-    return b'GGUF' + struct.pack('<IQQ', 3, 0, 0) + (b'\x00' * 16)
+def _minimal_gguf_bytes(kv_u32=None) -> bytes:
+    """Returns a valid GGUF v3 header with optional uint32 KV entries so GGUF parsers read real metadata."""
+    entries = list((kv_u32 or {}).items())
+    buf = bytearray(b'GGUF' + struct.pack('<IQQ', 3, 0, len(entries)))
+    for key, val in entries:
+        kb = key.encode('utf-8')
+        buf += struct.pack('<Q', len(kb)) + kb + struct.pack('<II', 4, int(val))
+    if len(buf) < 32:
+        buf += b'\x00' * (32 - len(buf))
+    return bytes(buf)
 
 
 class TestDSparkSupport(unittest.TestCase):
@@ -234,6 +242,55 @@ class TestDSparkSupport(unittest.TestCase):
         # C2: engine exit tears down proxy and reverts harness configs when no dashboard is live.
         mock_stop_proxy.assert_called()
         mock_revert.assert_called()
+
+    def test_dflash2_muse_glimmer_discovery_and_auto_alignment(self):
+        muse_dir = self.model_dir / 'unsloth__Muse-Glimmer-1.5-30B-GGUF'
+        muse_dir.mkdir(parents=True, exist_ok=True)
+        muse_main = muse_dir / 'Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf'
+        muse_dflash = muse_dir / 'dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf'
+        muse_main.write_bytes(_minimal_gguf_bytes())
+        muse_dflash.write_bytes(_minimal_gguf_bytes({'dflash.selector_rank': 256, 'dflash.selector_top_k': 16}))
+
+        sib = server_app.find_sibling_dspark(muse_main)
+        self.assertIsNotNone(sib)
+        self.assertEqual(sib['name'], 'dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf')
+        self.assertEqual(sib['spec_type'], 'draft-dflash2')
+        self.assertIsNone(server_app.find_sibling_dspark(muse_dflash))
+
+        with patch.object(server_app, 'MODEL_DIR', self.model_dir):
+            with self.assertRaises(HTTPException):
+                server_app.safe_model_path(str(muse_dflash), backend='llama.cpp')
+            client = TestClient(server_app.app)
+            resp = client.get('/api/models')
+            self.assertEqual(resp.status_code, 200)
+            by_name = {m['name']: m for m in resp.json()['models']}
+            self.assertTrue(by_name['dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf']['dspark'])
+            self.assertEqual(by_name['dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf']['dflash_spec_type'], 'draft-dflash2')
+            self.assertEqual(
+                by_name['Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf']['sibling_dspark']['spec_type'],
+                'draft-dflash2',
+            )
+
+        # Both auto and explicit draft-dspark on a DFlash2 sidecar emit --spec-type draft-dflash2
+        for req_mode, expected in (('auto', 'draft-dflash2'), ('draft-dspark', 'draft-dflash2'), ('draft-dflash', 'draft-dflash')):
+            params = server_app.Deploy(
+                path=str(muse_main),
+                backend='llama.cpp',
+                layers=99,
+                mtp_mode=req_mode,
+            )
+            args, active = self._run_start(
+                params,
+                meta_override={
+                    'architecture': 'muse-glimmer',
+                    'sibling_mmproj': None,
+                    'sibling_dspark': sib,
+                },
+            )
+            self.assertEqual(args[args.index('--spec-type') + 1], expected)
+            self.assertEqual(Path(args[args.index('--spec-draft-model') + 1]).resolve(), muse_dflash.resolve())
+            self.assertEqual(active['spec_type'], expected)
+            self.assertTrue(active['dspark_active'])
 
 
 if __name__ == '__main__':
