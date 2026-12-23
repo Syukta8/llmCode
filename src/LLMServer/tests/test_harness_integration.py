@@ -431,6 +431,8 @@ class TestHarnessIntegration(unittest.TestCase):
         self.assertIn(str(ep.REPO_ROOT), popen_env['PYTHONPATH'])
         yaml_text = fake_yaml.read_text(encoding='utf-8')
         self.assertIn('src.common.litellm_hooks.proxy_effort_hook', yaml_text)
+        self.assertIn('supports_xhigh_reasoning_effort: true', yaml_text)
+        self.assertIn('reasoning_effort_levels:', yaml_text)
 
     def test_reasoning_effort_normalizer_maps_high_to_xhigh(self):
         """Verifies LiteLLM pre-call normalizer maps high/max effort and large thinking budgets to xhigh."""
@@ -466,14 +468,21 @@ class TestHarnessIntegration(unittest.TestCase):
 
     def test_effort_survives_anthropic_adapter(self):
         """Ensure LiteLLM cannot reintroduce unsupported effort after the hook."""
+        import yaml
+        from src.common.endpoint import _proxy_yaml
         from src.common.litellm_hooks import normalize_reasoning_effort_payload
+        from litellm.llms.anthropic.messages.adapters.handler import LiteLLMMessagesToCompletionTransformationHandler
         from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
+
+        proxy_cfg = yaml.safe_load(_proxy_yaml('http://127.0.0.1:8080', 'llamacpp'))
+        model_info = proxy_cfg['model_list'][0]['model_info']
 
         cases = [
             ({'type': 'enabled', 'budget_tokens': 4096}, None, 'xhigh'),
             ({'type': 'enabled', 'budget_tokens': 2048}, None, 'medium'),
             ({'type': 'enabled', 'budget_tokens': 1024}, None, 'low'),
             ({'type': 'adaptive'}, 'high', 'xhigh'),
+            ({'type': 'adaptive'}, 'xhigh', 'xhigh'),
             ({'type': 'adaptive'}, None, 'xhigh'),
             ({'type': 'adaptive'}, 'medium', 'medium'),
         ]
@@ -487,6 +496,18 @@ class TestHarnessIntegration(unittest.TestCase):
                 translated = {'model': 'openai/llamacpp'}
                 adapter._translate_thinking_to_openai(request, translated, custom_llm_provider='openai')
                 self.assertEqual(translated['reasoning_effort'], expected)
+
+                completion_kwargs, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+                    max_tokens=1024,
+                    messages=[{'role': 'user', 'content': 'hi'}],
+                    model='openai/llamacpp',
+                    thinking=request.get('thinking'),
+                    extra_kwargs={
+                        'output_config': request.get('output_config'),
+                        'model_info': model_info,
+                    },
+                )
+                self.assertEqual(completion_kwargs['reasoning_effort'], expected)
 
     def test_stop_and_uninstall_preserve_mcp_servers(self):
         """Engine stop (revert_harness_configs) and uninstall (cleanup_agent_configs) keep CLI MCPs intact."""

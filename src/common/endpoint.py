@@ -72,6 +72,12 @@ def _proxy_yaml(engine_url: str, alias: str, upstream_model: Optional[str] = Non
             f'      model: {json.dumps("openai/" + target_model)}\n'
             f'      api_base: {json.dumps(engine_url.rstrip("/") + "/v1")}\n'
             f'      api_key: os.environ/LLMCODE_ENGINE_KEY\n'
+            f'    model_info:\n'
+            f'      supports_xhigh_reasoning_effort: true\n'
+            f'      reasoning_effort_levels:\n'
+            f'        - low\n'
+            f'        - medium\n'
+            f'        - xhigh\n'
         )
     return (
         'model_list:\n' + ''.join(entries) +
